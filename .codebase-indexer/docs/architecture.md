@@ -8,7 +8,7 @@ Native macOS GPUI agent IDE (Rust, edition 2024, MSRV 1.88) with an iOS SwiftUI 
 chat/
   Cargo.toml              # Main macOS GPUI app crate (`chat`)
   build.rs                # Embeds `migrations/*.sql` into OUT_DIR/migrations.rs & stamps CHAT_BUILD_COMMIT
-  migrations/             # 11 SQLite schema migrations (WAL + FTS5)
+  migrations/             # 14 SQLite schema migrations (WAL + FTS5)
   helpers/voice/          # Bundled macOS Swift CLI (`chat-voice`, Apple SpeechAnalyzer + --pcm)
   scripts/                # build-app.sh, build-voice.sh, install-app.sh, mock-agent.py, mock-voice.py, new-migration.sh
   vendor/gpui/            # Vendored GPUI 0.2.2 patched via [patch.crates-io] for Metal backdrop blur
@@ -18,7 +18,7 @@ chat/
     agent.rs              # ACP (Agent Client Protocol) subprocess & session bridge
     agent/                # Provider usage helpers (antigravity_usage.rs)
     model.rs              # Core domain model: Project, Thread, Block, TurnRecord
-    store.rs              # SQLite persistence + FTS5 trigram search + telemetry effectiveness queries
+    store.rs              # SQLite persistence + FTS5 trigram search + telemetry, policy & ACE memory stores
     store/                # Migration runner (migrations.rs)
     workspace.rs          # Top-level GPUI Workspace entity & actions
     workspace/            # 62 UI, motion, editor, terminal, git, voice, board, monitor, prototype, e2e submodules
@@ -40,7 +40,9 @@ chat/
     dev_server.rs         # Auto-detected/custom dev-server process manager & TCP port probe
     board.rs              # Per-project Jira/Kanban board persistence (`boards.json`)
     monitor.rs            # Native macOS system & child-process subtree telemetry sampler
-    trace_learning.rs     # SPANS turn analyzer, self-improvements ledger, heavy-turn auto-handoff
+    ace_memory.rs         # Bitemporal ACE delta-curated per-project memory (Tier-1 frozen snapshots & Tier-3 rules)
+    self_tuning.rs        # Per-project adaptive control plane (Empirical-Bayes bandit, cost pacer, canary/rollback gate)
+    trace_learning.rs     # SPANS turn analyzer, self-improvements ledger, policy-aware heavy-turn auto-handoff
     build_cache.rs        # Cargo profile cache cleaner (`debug`/`local`/`release`)
     pstack.rs             # P-Stack workflow phases (Plan/Patch/Prove/Repair/Polish)
     revisit.rs, ztk.rs    # Local Revisit UI MCP & ztk CLI hook integrations
@@ -57,18 +59,19 @@ chat/
 |---|---|
 | `src/main.rs` | Boots GPUI `Application`, menus, keybindings, or dispatches `--worktree-tool` / `--mcp-proxy` |
 | `src/agent.rs` | Spawns ACP agent subprocesses (`npx`, `agy`) and translates protocol events |
-| `src/model.rs` | Holds `Project`, `Thread` (pinned/archived/work mode/checkpoints), `Block`, `TurnRecord`, and turn-folding state |
-| `src/store.rs` | SQLite read/writer connections, incremental block saves, FTS5 trigram search, effectiveness queries |
+| `src/model.rs` | Holds `Project` (including pathless `Conversations`), `Thread` (pinned/archived/work mode/checkpoints), `Block`, `TurnRecord` (with grounded outcome attribution), and turn-folding state |
+| `src/store.rs` | SQLite read/writer connections, incremental block saves, cross-project thread moves, FTS5 trigram search, effectiveness queries, and policy/ACE memory persistence |
 | `src/workspace.rs` + `src/workspace/` | GPUI views: chat, composer, sidebar, diffs, terminal, commit graph, board, monitor, dev servers, voice, prototypes, e2e |
 | `src/git.rs` + `src/git_watch.rs` + `src/graph.rs` | Git CLI wrappers (NUL-delimited), `.gitignore`-aware FS watch, lane layout |
 | `src/lsp/` | Read-only LSP client (`clangd`, `rust-analyzer`, etc.) for go-to-definition/references |
 | `src/remote.rs` | iroh `chat/remote/1` QUIC endpoint for paired iPhone companion |
 | `src/worktree_tool.rs` | Stdio MCP server for worktree/title/prototype, codebase index (`query_codebase`, `get_machine_ir`, `slice_bytes`, `ast_slice`, `review_context`, `query_index_sql`), `read_spill`, and companion repo tools |
 | `src/codebase_index.rs` + `src/companion.rs` + `src/context_pack.rs` | Native incremental SQLite FTS5/BM25/PageRank indexer, `#IR1` export, slicing/pruning, companion repo broker, and surgical context packing |
-| `src/mcp_proxy.rs` + `src/spill_firewall.rs` | Single-meta-tool external MCP proxy (`discover_tools`/`call_tool`) and >8 KiB disk-backed spill firewall |
+| `src/mcp_proxy.rs` + `src/spill_firewall.rs` | Single-meta-tool external MCP proxy (`discover_tools`/`call_tool`) and disk-backed spill firewall (policy-tuned `CHAT_SPILL_THRESHOLD_BYTES`, default 8 KiB) |
 | `src/context_gc.rs` + `src/shadow_verifier.rs` + `src/pipeline.rs` | Dead-context GC, synchronous fast post-edit verifier, Scout-to-Surgeon / parallel review / worktree A/B race orchestration |
 | `src/voice.rs` + `src/voice/` + `helpers/voice/` | Local voice dictation via `chat-voice` (Apple `SpeechAnalyzer` / `--pcm`) and Handy Metal STT worker |
-| `src/dev_server.rs` + `src/board.rs` + `src/monitor.rs` + `src/trace_learning.rs` | Dev-server process runner, per-project Kanban board, macOS system/process monitor, SPANS trace-learning analyzer |
+| `src/dev_server.rs` + `src/board.rs` + `src/monitor.rs` | Dev-server process runner, per-project Kanban board, macOS system/process monitor |
+| `src/self_tuning.rs` + `src/ace_memory.rs` + `src/trace_learning.rs` | Closed-loop per-project adaptive policy control plane, bitemporal ACE project memory (Tier-1 frozen snapshots & Tier-3 scoped rules), and SPANS trace-learning ledger |
 | `src/build_cache.rs` + `src/project_icon.rs` + `src/accessibility.rs` + `src/sys_limits.rs` | Cargo build-cache cleaner, project icon discovery, macOS Accessibility check, `RLIMIT_NOFILE` lift |
 | `src/pstack.rs` + `src/revisit.rs` + `src/ztk.rs` | P-Stack state machine, Revisit UI MCP wiring, and `ztk` hook/telemetry integration |
 | `vendor/gpui/` | Vendored GPUI `0.2.2` with Metal `MPSImageGaussianBlur` frosted-glass backdrop blur |
@@ -88,8 +91,8 @@ chat/
 | `scripts/mock-voice.py` | CLI (Test) | Stand-in `chat-voice` helper for voice E2E tests |
 
 ## Data Flow
-1. **Agent turns:** `Workspace` sends a `Command` to `src/agent.rs`, which spawns/communicates with an ACP subprocess over stdio. Incoming ACP `SessionUpdate`s become plain `Event`s folded into `Thread` (`src/model.rs`) and persisted incrementally to SQLite (`src/store.rs`). Completed turns feed `trace_learning.rs` and optional `shadow_verifier.rs` post-edit checks.
-2. **Agent-to-app MCP tools & token firewall:** Agent subprocesses launch `chat --worktree-tool` (`src/worktree_tool.rs`) for workspace RPCs over Unix socket plus local native codebase index tools (`query_codebase`, `get_machine_ir`, `slice_bytes`, `ast_slice`, `review_context`, `query_index_sql`, `read_spill`). External stdio MCP servers can route through `chat --mcp-proxy` (`src/mcp_proxy.rs`), which spills >8 KiB responses via `src/spill_firewall.rs`.
+1. **Agent turns:** `Workspace` sends a `Command` to `src/agent.rs`, which spawns/communicates with an ACP subprocess over stdio and injects frozen Turn-1 ACE Repo Snapshots (`src/ace_memory.rs`) plus per-project policy env vars (`src/self_tuning.rs`). Incoming ACP `SessionUpdate`s become plain `Event`s folded into `Thread` (`src/model.rs`) with grounded `compute_outcome_score` attribution and persisted incrementally to SQLite (`src/store.rs`). Completed turns and `shadow_verifier.rs` outcomes feed `trace_learning.rs`, `self_tuning.rs` (canary promotion / automatic rollback), and `ace_memory.rs` reflection; review pipelines attach matching Tier-3 scoped rules.
+2. **Agent-to-app MCP tools & token firewall:** Agent subprocesses launch `chat --worktree-tool` (`src/worktree_tool.rs`) for workspace RPCs over Unix socket plus local native codebase index tools (`query_codebase`, `get_machine_ir`, `slice_bytes`, `ast_slice`, `review_context`, `query_index_sql`, `read_spill`). External stdio MCP servers can route through `chat --mcp-proxy` (`src/mcp_proxy.rs`), which spills oversized responses via `src/spill_firewall.rs` using the project's learned `CHAT_SPILL_THRESHOLD_BYTES` (default 8 KiB).
 3. **Code review & Git:** `git_watch.rs` watches project folders and `.git` refs; `git.rs` runs NUL-delimited git commands; `lsp/` queries local language servers read-only for symbol navigation in `workspace/panes.rs`.
 4. **Local voice dictation:** `workspace/voice.rs` spawns `chat-voice` (`helpers/voice/main.swift`) for Apple `SpeechAnalyzer` JSON events or `--pcm` 16 kHz mono frames piped to Handy's headless `--transcribe-worker` (`src/voice/handy.rs`), feeding `voice/dictation.rs` into the composer.
 5. **Dev servers & telemetry:** `dev_server.rs` spawns project run commands and probes listening TCP ports; `monitor.rs` samples macOS host and child-process subtrees for `workspace/monitor_view.rs`.
@@ -98,7 +101,7 @@ chat/
 ## Multi-Layer Context Artifacts
 | Artifact | Location | Why It Matters |
 |---|---|---|
-| Database schema | `migrations/*.sql` (11 files) | Defines `projects`, `threads` (including `pinned_at`, `archived_at`, `work_mode`, `turn_checkpoints`, `turn_diffs`, `pending_fork_context`), `blocks`, `block_text` (FTS5 trigram), usage stats, missions, context audits, and skill snapshots |
+| Database schema | `migrations/*.sql` (14 files) | Defines `projects`, `threads` (including `pinned_at`, `archived_at`, `work_mode`, `turn_checkpoints`, `turn_diffs`, `pending_fork_context`), `turns` (including `policy_version`, `outcome_score`, `verifier_passed`), `blocks`, `block_text` (FTS5 trigram), `project_policies`, `global_bandit_priors`, `ace_memory_bullets`, usage stats, missions, context audits, and skill snapshots |
 | Native codebase index DB | `.codebase-indexer/index.db` | SQLite FTS5 + BM25 + PageRank symbol/file index and `access_log` telemetry maintained by `src/codebase_index.rs` |
 | Kanban board store | App Support `boards.json` | Per-project persistent task cards keyed by project root (`src/board.rs`) |
 | API contract | `openapi*.yaml` / `openapi*.json` | — not found in scan |

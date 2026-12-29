@@ -64,3 +64,10 @@
 **Why (inferred):** Commits `37e2c0b` ("add incremental sync_index_db, #IR1 export, byte slicing, log distillation, and L2P pruning"), `8e1542c` ("expose get_machine_ir/slice_bytes and distill shadow verifier logs"), and `e1e1faf` ("add effectiveness summary query and Codebase Index readout").
 **Tradeoffs:** Duplicates indexing/IR logic in Rust (`src/codebase_index.rs`, `src/worktree_tool.rs`) alongside skill helper scripts.
 **Alternatives considered:** — not determinable from git history
+
+## Closed-Loop Per-Project Self-Tuning & Bitemporal ACE Memory
+**Date:** 2026-12-26
+**Why:** Replace static handoff, spill-threshold, and discovery constants with versioned per-project policies tuned from grounded turn outcomes (Hierarchical Empirical-Bayes Thompson Sampling with anonymous numeric-only global priors, primal–dual cost pacing, and an immutable Pareto/circuit-breaker rollback gate), while storing learned repo rules as bitemporal ACE bullets compiled into a frozen, timestamp-free Turn-1 Tier-1 Repo Snapshot (<=1,200 tokens) to preserve prompt-cache stability.
+**Why (inferred):** Commit `4f3576b` ("feat: closed-loop outcome attribution, per-project self-tuning, ACE memory, and Context panel controls") and module headers in `src/self_tuning.rs` and `src/ace_memory.rs` cite prompt-cache-safe Turn-1 freezing, numeric-only cross-project priors, and automatic regression rollback.
+**Tradeoffs:** Adds three SQLite migrations (`project_policies`, `global_bandit_priors`, `ace_memory_bullets`, plus `turns` outcome columns) and requires Context panel UI controls (`src/workspace/side.rs`) to inspect, approve/deprecate, or roll back learned state.
+**Alternatives considered:** — not determinable from git history
