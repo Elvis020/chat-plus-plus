@@ -1503,7 +1503,7 @@ fn unified_sidebar_switches_projects_and_keeps_settings_available_when_hidden(
         1,
         "the fixture opens its real project, with Chats at index zero"
     );
-    assert_eq!(d.read(|s| s.projects[0].name.to_string()), "Chats");
+    assert_eq!(d.read(|s| s.projects[0].name.to_string()), "Conversations");
 
     let sidebar =
         d.cx.debug_bounds("unified-sidebar")
@@ -1576,7 +1576,7 @@ fn unified_sidebar_switches_projects_and_keeps_settings_available_when_hidden(
             .iter()
             .map(|p| p.name.to_string())
             .collect::<Vec<_>>()),
-        ["Chats", "second-project", "demo"],
+        ["Conversations", "second-project", "demo"],
         "dropping a folder project below its neighbor reorders it without moving Chats"
     );
 
@@ -1601,7 +1601,7 @@ fn unified_sidebar_switches_projects_and_keeps_settings_available_when_hidden(
             .iter()
             .map(|p| p.name.to_string())
             .collect::<Vec<_>>()),
-        ["Chats", "demo", "second-project"],
+        ["Conversations", "demo", "second-project"],
         "a one-move drag reorders adjacent folder projects"
     );
     assert_eq!(
@@ -4079,6 +4079,7 @@ fn scrolling_up_over_tall_work_done_blocks_does_not_jump(cx: &mut TestAppContext
                         output: String::new(),
                         diffs: Vec::new(),
                         locations: Vec::new(),
+                        subagent: None,
                     }));
                 }
                 thread.blocks.push(Block::Text(format!(
@@ -4509,8 +4510,8 @@ fn delete_any_thread_and_auto_delete_expired_threads(cx: &mut TestAppContext) {
 
         let mut recent = crate::model::Thread::new(recent_id, 0);
         recent.title = "Recent Thread".into();
-        recent.created_at = Some(90_000_000);
-        recent.active_at = Some(90_000_000);
+        recent.created_at = Some(300_000_000);
+        recent.active_at = Some(300_000_000);
 
         let mut pinned_old = crate::model::Thread::new(pinned_old_id, 0);
         pinned_old.title = "Pinned Old".into();
@@ -4526,12 +4527,12 @@ fn delete_any_thread_and_auto_delete_expired_threads(cx: &mut TestAppContext) {
         cx.notify();
     });
 
-    // Auto-delete at now = 100_000_000: threads older than 86_400_000 ms (cutoff 13_600_000) are deleted,
-    // except pinned and blank threads.
+    // Auto-delete at now = 400_000_000: threads older than 4 * 86_400_000 ms (345_600_000 ms, cutoff 54_400_000)
+    // are deleted, while threads under 4 days old, pinned, and blank threads are kept.
     let ws = d.ws.clone();
     let changed = d
         .cx
-        .update(|window, cx| ws.update(cx, |s, cx| s.auto_delete_expired_threads_at(100_000_000, window, cx)));
+        .update(|window, cx| ws.update(cx, |s, cx| s.auto_delete_expired_threads_at(400_000_000, window, cx)));
     assert!(changed, "expected old unpinned thread to be auto-deleted");
     d.settle();
 

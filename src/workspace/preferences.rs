@@ -699,12 +699,31 @@ impl Workspace {
                             .min_w_0()
                             .gap(px(1.))
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(crate::theme::scaled_ui(12.5)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(colors.text))
-                                    .child(name),
+                                row()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(crate::theme::scaled_ui(12.5)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text))
+                                            .child(name),
+                                    )
+                                    .when(preview.gradient.is_some(), |r| {
+                                        r.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(Hsla::from(rgb(preview.blue)).opacity(0.16))
+                                                .font_family(mono())
+                                                .text_size(px(crate::theme::scaled_mono(9.)))
+                                                .text_color(rgb(preview.blue))
+                                                .child("Gradient"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -852,11 +871,68 @@ impl Workspace {
             )
     }
 
+    fn composer_font_size(&self) -> f32 {
+        self.settings
+            .composer_font_size
+            .unwrap_or_else(|| crate::theme::scaled_ui(14.))
+    }
+
+    fn set_composer_font_size(&mut self, size: Option<f32>, cx: &mut Context<Self>) {
+        self.settings.composer_font_size = size;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn composer_font_size_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let size = self.composer_font_size();
+        let (min, max) = (12., 22.);
+        row()
+            .w(px(CONTROL))
+            .justify_end()
+            .gap_1()
+            .child(
+                Button::new("pref-composer-size-minus")
+                    .icon(IconName::Minus)
+                    .ghost()
+                    .xsmall()
+                    .disabled(size <= min)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.set_composer_font_size(Some((size - 1.).max(min)), cx);
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(62.))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(colors.corner(5.)))
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .font_family(mono())
+                    .text_size(px(crate::theme::scaled_mono(12.)))
+                    .child(format!("{size:.0} px")),
+            )
+            .child(
+                Button::new("pref-composer-size-plus")
+                    .icon(IconName::Plus)
+                    .ghost()
+                    .xsmall()
+                    .disabled(size >= max)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.set_composer_font_size(Some((size + 1.).min(max)), cx);
+                    })),
+            )
+    }
+
     fn reset_typography(&mut self, cx: &mut Context<Self>) {
         self.settings.ui_font = None;
         self.settings.mono_font = None;
         self.settings.ui_font_size = None;
         self.settings.mono_font_size = None;
+        self.settings.composer_font_size = None;
         let _ = self.settings.save();
         self.apply_typography(cx);
         cx.notify();
@@ -1383,10 +1459,14 @@ impl Workspace {
             })
     }
 
+    #[cfg(feature = "local-revisit")]
     pub(super) fn refresh_revisit_status(&mut self) {
         self.revisit_status =
             crate::revisit::detect(None, self.settings.revisit_ui_script.as_deref());
     }
+
+    #[cfg(not(feature = "local-revisit"))]
+    pub(super) fn refresh_revisit_status(&mut self) {}
 
     pub(super) fn refresh_build_caches(&mut self, cx: &mut Context<Self>) {
         self.build_cache_error = None;
@@ -1488,6 +1568,7 @@ impl Workspace {
         btn.into_any_element()
     }
 
+    #[cfg(feature = "local-revisit")]
     pub(super) fn set_revisit_ui(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.refresh_revisit_status();
         self.settings.revisit_ui = enabled;
@@ -1496,6 +1577,7 @@ impl Workspace {
         cx.notify();
     }
 
+    #[cfg(feature = "local-revisit")]
     pub(super) fn set_project_mcp_enabled(
         &mut self,
         mcp_id: &str,
@@ -1672,7 +1754,27 @@ impl Workspace {
                     .flex_wrap()
                     .child(pill("Native Rust engine", enabled))
                     .child(pill("Auto-eligibility gate", enabled))
-                    .child(status_pill(project_label, project_bg, project_fg)),
+                    .child(status_pill(project_label, project_bg, project_fg))
+                    .child(if crate::codebase_index::local_skill_installed() {
+                        pill("Skill · Local", true).into_any_element()
+                    } else {
+                        row()
+                            .id("open-codebase-indexer-repo")
+                            .h(px(20.))
+                            .px(px(8.))
+                            .gap(px(5.))
+                            .rounded_full()
+                            .bg(rgb(colors.hover))
+                            .cursor_pointer()
+                            .text_size(px(crate::theme::scaled_ui(11.)))
+                            .text_color(rgb(colors.text))
+                            .hover(|s| s.bg(rgb(colors.selected)))
+                            .child("GitHub · codebase-indexer-extended ↗")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url(crate::codebase_index::REPO_URL);
+                            }))
+                            .into_any_element()
+                    }),
             )
     }
 
@@ -1881,6 +1983,7 @@ impl Workspace {
             )
     }
 
+    #[cfg(feature = "local-revisit")]
     fn revisit_section(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
         let available = self.revisit_status.available();
         let enabled = self.settings.revisit_ui && available;
@@ -2008,6 +2111,7 @@ impl Workspace {
             )
     }
 
+    #[cfg(feature = "local-revisit")]
     fn project_mcp_section(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
         let current = self.current_project();
         let project_path = current.path.as_deref();
@@ -2248,10 +2352,19 @@ impl Workspace {
             .child(self.accessibility_section(colors, cx))
             .child(card_section_header(colors, "Shell compression (ztk)"))
             .child(self.ztk_section(colors, cx))
-            .child(card_section_header(colors, "Design references (Revisit UI)"))
-            .child(self.revisit_section(colors, cx))
-            .child(card_section_header(colors, "Project MCP servers"))
-            .child(self.project_mcp_section(colors, cx))
+            .when(cfg!(feature = "local-revisit"), |s| {
+                #[cfg(feature = "local-revisit")]
+                {
+                    s.child(card_section_header(colors, "Design references (Revisit UI)"))
+                        .child(self.revisit_section(colors, cx))
+                        .child(card_section_header(colors, "Project MCP servers"))
+                        .child(self.project_mcp_section(colors, cx))
+                }
+                #[cfg(not(feature = "local-revisit"))]
+                {
+                    s
+                }
+            })
             .child(card_section_header(colors, "Codebase index"))
             .child(self.codebase_index_section(colors, cx))
     }
@@ -3167,6 +3280,13 @@ impl Workspace {
                 self.font_size_picker(FontRole::Mono, cx).into_any_element(),
             ),
             row(
+                Appearance,
+                "Fonts",
+                "Composer font size",
+                "Text size inside the chat composer input (12–22 px).",
+                self.composer_font_size_picker(cx).into_any_element(),
+            ),
+            row(
                 Editor,
                 "Code",
                 "Tab width",
@@ -3504,7 +3624,8 @@ impl Workspace {
                 let customised = self.settings.ui_font.is_some()
                     || self.settings.mono_font.is_some()
                     || self.settings.ui_font_size.is_some()
-                    || self.settings.mono_font_size.is_some();
+                    || self.settings.mono_font_size.is_some()
+                    || self.settings.composer_font_size.is_some();
                 page = page.child(self.font_preview(colors)).child(row().pt_4().child(div().flex_1()).when(customised, |s| {
                     s.child(
                         Button::new("reset-fonts")

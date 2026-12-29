@@ -45,6 +45,7 @@ mod select;
 mod self_update;
 mod send_morph;
 mod side;
+mod side_question;
 mod skill_usage;
 mod snow;
 mod stars;
@@ -466,6 +467,8 @@ pub struct Workspace {
     expanded_projects: HashSet<u64>,
     /// Whether the sidebar's Pinned threads section is expanded.
     pinned_open: bool,
+    /// Whether the sidebar's pathless Conversations section is expanded.
+    conversations_open: bool,
     /// Active thread hygiene filter in the unified sidebar.
     sidebar_filter: sidebar::SidebarThreadFilter,
     /// Whether the sidebar's Projects section is expanded.
@@ -660,6 +663,13 @@ pub struct Workspace {
     build_cache_error: Option<String>,
     /// Tool calls opened to show their full command and output, by thread and block.
     open_tools: HashSet<(usize, usize)>,
+    /// Live sub-agent cards the user explicitly collapsed while still running.
+    collapsed_live_tools: HashSet<(usize, usize)>,
+    /// Background Antigravity sub-agent transcripts currently being tailed `(thread_id, agent_id)`.
+    tailed_subagents: HashSet<(usize, String)>,
+    /// Ephemeral read-only split-chat side-question pane (at most one active).
+    side_question: Option<side_question::SideQuestionState>,
+    side_question_gen: u64,
     /// Pointer-opened tool details get a one-shot reveal; keyboard disclosure is instant.
     tool_detail_motion: HashMap<(usize, usize), MotionAction>,
     /// Finished turns whose folded activity is shown, by thread and the turn's closing block.
@@ -1114,6 +1124,7 @@ impl Workspace {
             side_drag: None,
             expanded_projects: HashSet::from([initial_project_id]),
             pinned_open: initial_pinned_open,
+            conversations_open: true,
             sidebar_filter: sidebar::SidebarThreadFilter::default(),
             projects_open: true,
             projects_motion: None,
@@ -1252,6 +1263,10 @@ impl Workspace {
             build_cache_armed: [false; 3],
             build_cache_error: None,
             open_tools: HashSet::new(),
+            collapsed_live_tools: HashSet::new(),
+            tailed_subagents: HashSet::new(),
+            side_question: None,
+            side_question_gen: 0,
             tool_detail_motion: HashMap::new(),
             open_summaries: HashSet::new(),
             open_boards: HashSet::new(),
@@ -1836,6 +1851,11 @@ impl Workspace {
 
     pub(super) fn toggle_pinned_section(&mut self, cx: &mut Context<Self>) {
         self.pinned_open = !self.pinned_open;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_conversations_section(&mut self, cx: &mut Context<Self>) {
+        self.conversations_open = !self.conversations_open;
         cx.notify();
     }
 
@@ -2866,7 +2886,17 @@ impl Workspace {
         }
         let active_project = self.project == proj_idx;
         let selected = active_project.then(|| self.current_thread().map(|thread| thread.id)).flatten();
+        let removed_scratch = self
+            .projects
+            .get(proj_idx)
+            .filter(|p| p.path.is_none())
+            .and_then(|p| p.threads.get(index))
+            .and_then(|t| t.created_at)
+            .and_then(Settings::conversation_scratch_existing);
         self.projects[proj_idx].threads.remove(index);
+        if let Some(scratch_dir) = removed_scratch {
+            let _ = std::fs::remove_dir_all(scratch_dir);
+        }
         self.drafts.remove(&id);
         self.live.retain(|live| *live != id);
         self.kill_thread_shells(id);
@@ -2977,7 +3007,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        const ONE_DAY_MS: i64 = 86_400_000;
+        const FOUR_DAYS_MS: i64 = 4 * 86_400_000;
         let mut expired = Vec::new();
         for (proj_idx, project) in self.projects.iter().enumerate() {
             for thread in &project.threads {
@@ -2987,7 +3017,7 @@ impl Workspace {
                 let Some(last_at) = thread.last_active_at(now_ms) else {
                     continue;
                 };
-                if now_ms.saturating_sub(last_at) > ONE_DAY_MS {
+                if now_ms.saturating_sub(last_at) > FOUR_DAYS_MS {
                     expired.push((proj_idx, thread.id));
                 }
             }
@@ -3149,6 +3179,11 @@ impl Workspace {
     }
 
     fn add_project_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let index = self.ensure_project_path(path, cx);
+        self.select_project(index, cx);
+    }
+
+    fn ensure_project_path(&mut self, path: PathBuf, _cx: &mut Context<Self>) -> usize {
         match self
             .projects
             .iter()
@@ -3159,7 +3194,7 @@ impl Workspace {
                 self.settings
                     .removed_projects
                     .retain(|entry| entry.path != path);
-                self.select_project(existing, cx);
+                existing
             }
             None => {
                 let entry = self
@@ -3187,9 +3222,359 @@ impl Workspace {
                     );
                 }
                 self.projects.push(project);
-                self.select_project(self.projects.len() - 1, cx);
+                self.projects.len() - 1
             }
         }
+    }
+
+    /// Return (and create) an isolated scratch folder for a pathless conversation
+    /// so files/blueprints created during brainstorming can later move cleanly.
+    fn ensure_conversation_scratch(&mut self, project: usize, thread: usize) -> PathBuf {
+        let Some(p) = self.projects.get(project) else {
+            return Settings::scratch();
+        };
+        if p.path.is_some() {
+            return p.path.clone().unwrap_or_else(Settings::scratch);
+        }
+        let existing_stamp = p.threads.get(thread).and_then(|t| t.created_at);
+        let stamp = if let Some(ts) = existing_stamp {
+            ts
+        } else {
+            let mut ts = crate::model::now_ms();
+            let used: HashSet<i64> = p.threads.iter().filter_map(|t| t.created_at).collect();
+            while used.contains(&ts) {
+                ts += 1;
+            }
+            if let Some(t) = self.projects[project].threads.get_mut(thread) {
+                t.created_at = Some(ts);
+            }
+            ts
+        };
+        Settings::conversation_scratch(stamp)
+    }
+
+    /// Existing isolated scratch directory for a pathless conversation, if any.
+    pub(super) fn conversation_scratch_existing(&self, project: usize, thread: usize) -> Option<PathBuf> {
+        let p = self.projects.get(project)?;
+        if p.path.is_some() {
+            return None;
+        }
+        let t = p.threads.get(thread)?;
+        t.created_at.and_then(Settings::conversation_scratch_existing)
+    }
+
+    /// Prompt the user to choose or create a folder, register it as a project,
+    /// and move the conversation (plus any scratch files/blueprints) into it.
+    pub(super) fn move_thread_to_new_folder(
+        &mut self,
+        from_proj: usize,
+        thread_id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Move conversation to folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |s, window, cx| {
+                let target_proj = s.ensure_project_path(folder, cx);
+                s.save_projects_logged();
+                s.find_own_repo(cx);
+                s.move_thread_to_project(from_proj, thread_id, target_proj, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Move a conversation thread from `from_proj` into folder project `to_proj`,
+    /// transferring any files created in its isolated scratch folder and handing
+    /// off its conversation context to a fresh session rooted in `to_proj`.
+    pub(super) fn move_thread_to_project(
+        &mut self,
+        from_proj: usize,
+        thread_id: usize,
+        to_proj: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if from_proj == to_proj {
+            return;
+        }
+        let Some(target_path) = self.projects.get(to_proj).and_then(|p| p.path.clone()) else {
+            return;
+        };
+        let target_name = self.projects[to_proj].name.clone();
+        let target_project_id = self.projects[to_proj].id;
+        let Some(thread_idx) = self
+            .projects
+            .get(from_proj)
+            .and_then(|p| p.threads.iter().position(|t| t.id == thread_id))
+        else {
+            return;
+        };
+
+        // Ensure blocks are loaded from SQLite before building the handoff digest.
+        if let Some(store) = &self.store
+            && let Some(t) = self.projects[from_proj].threads.get_mut(thread_idx)
+            && t.unloaded
+        {
+            store.load_blocks(t);
+        }
+
+        // Transfer any files created in the conversation's isolated scratch folder.
+        let scratch_dir = self.conversation_scratch_existing(from_proj, thread_idx);
+        let moved_files = scratch_dir
+            .as_deref()
+            .map(|src| transfer_scratch_files(src, &target_path))
+            .unwrap_or_default();
+
+        // Build handoff digest before removing the thread from its source project.
+        let handoff_digest = {
+            let t = &self.projects[from_proj].threads[thread_idx];
+            if t.blocks.is_empty() {
+                None
+            } else {
+                let existing = t
+                    .pending_fork_context
+                    .clone()
+                    .unwrap_or_else(|| self.build_handoff_digest(t));
+                let mut note = format!(
+                    "{existing}\n\n[Workspace handoff]\nThis conversation was moved from pathless Conversations into project folder `{}`.",
+                    target_path.display()
+                );
+                if !moved_files.is_empty() {
+                    let listed: Vec<String> = moved_files
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    note.push_str(&format!(
+                        "\nMoved files into this folder: {}. Continue working directly in this project folder.",
+                        listed.join(", ")
+                    ));
+                }
+                Some(note)
+            }
+        };
+
+        if self.voice.as_ref().is_some_and(|v| v.thread == thread_id) {
+            self.finish_voice(cx);
+        }
+        self.live.retain(|live| *live != thread_id);
+        self.kill_thread_shells(thread_id);
+        self.clear_thread_attention(thread_id);
+
+        let mut thread = self.projects[from_proj].threads.remove(thread_idx);
+        if thread.state.busy() {
+            thread.send(Command::Cancel);
+            thread.state = ThreadState::Idle;
+        }
+        // Drop the old scratch-bound session so reconnect starts cleanly in `target_path`.
+        thread.picks = thread.current_picks();
+        thread.session = None;
+        thread.session_id = None;
+        thread.settings.clear();
+        thread.defaults.clear();
+        thread.commands.clear();
+        thread.worktrees.clear();
+        thread.usage = None;
+        thread.cost = None;
+        thread.pending_fork_context = handoff_digest;
+        thread.invalidate_context_audit();
+        thread.invalidate_transcript();
+
+        let notice = if moved_files.is_empty() {
+            format!("Moved to {target_name}. Next message continues in this folder.")
+        } else {
+            let preview: Vec<String> = moved_files
+                .iter()
+                .take(4)
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let extra = if moved_files.len() > 4 {
+                format!(" +{} more", moved_files.len() - 4)
+            } else {
+                String::new()
+            };
+            format!(
+                "Moved to {target_name} · transferred {} item{} ({}{extra}). Next message continues in this folder.",
+                moved_files.len(),
+                if moved_files.len() == 1 { "" } else { "s" },
+                preview.join(", "),
+            )
+        };
+        thread.notice(notice);
+
+        self.projects[to_proj].threads.insert(0, thread);
+        self.expanded_projects.insert(target_project_id);
+        self.closing_projects.remove(&target_project_id);
+        self.projects_open = true;
+
+        self.select_project(to_proj, cx);
+        self.select_thread(0, cx);
+        if self.projects[to_proj].threads[0].session.is_none() {
+            self.connect(to_proj, 0, cx);
+        }
+        self.refresh_git(cx);
+        self.save_soon(cx);
+        self.composer.update(cx, |c, cx| c.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Tail a background Antigravity sub-agent's live `transcript.jsonl` so its
+    /// tool calls, focus updates, and final report stream into its Sub-agent Card.
+    fn maybe_tail_subagent(
+        &mut self,
+        thread_id: usize,
+        tool_call_id: String,
+        agent_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !is_safe_subagent_id(&agent_id) {
+            return;
+        }
+        let Some(transcript_path) = antigravity_subagent_transcript_path(&agent_id) else {
+            return;
+        };
+        let key = (thread_id, agent_id.clone());
+        if !self.tailed_subagents.insert(key.clone()) {
+            return;
+        }
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let mut wait_ticks = 0usize;
+            let mut seen_file = false;
+            let mut last_len: u64 = 0;
+            let mut idle_ticks = 0usize;
+            // Poll up to ~30 minutes (2250 * 800ms).
+            for _ in 0..2250 {
+                let path_clone = transcript_path.clone();
+                let poll = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let meta = std::fs::metadata(&path_clone).ok()?;
+                        let len = meta.len();
+                        let snap = parse_antigravity_transcript(&path_clone)?;
+                        Some((len, snap))
+                    })
+                    .await;
+
+                match poll {
+                    None => {
+                        wait_ticks += 1;
+                        // If no Antigravity transcript appears within ~6.4s (e.g. Codex agent_id), stop cleanly.
+                        if !seen_file && wait_ticks >= 8 {
+                            break;
+                        }
+                    }
+                    Some((len, snap)) => {
+                        seen_file = true;
+                        if len != last_len {
+                            last_len = len;
+                            idle_ticks = 0;
+                        } else {
+                            idle_ticks += 1;
+                        }
+                        let stale_done = idle_ticks >= 225; // ~3 minutes with no transcript growth
+                        let done = snap.is_done || stale_done;
+                        let keep_going = weak
+                            .update(cx, |s, cx| {
+                                let Some(thread) = s
+                                    .projects
+                                    .iter_mut()
+                                    .flat_map(|p| p.threads.iter_mut())
+                                    .find(|t| t.id == thread_id)
+                                else {
+                                    return false;
+                                };
+                                let Some(block_idx) =
+                                    thread.blocks.iter().rposition(|b| matches!(b, Block::Tool(t) if t.id == tool_call_id))
+                                else {
+                                    return false;
+                                };
+                                let mut changed = false;
+                                if let Some(Block::Tool(tool)) = thread.blocks.get_mut(block_idx) {
+                                    let meta = tool
+                                        .subagent
+                                        .get_or_insert_with(crate::model::SubagentMeta::default);
+                                    meta.started_at.get_or_insert_with(crate::model::now_ms);
+                                    if meta.steps != snap.steps {
+                                        meta.steps = snap.steps;
+                                        changed = true;
+                                    }
+                                    if meta.focus != snap.focus {
+                                        meta.focus = snap.focus;
+                                        changed = true;
+                                    }
+                                    let want_live = !done;
+                                    if meta.live != want_live {
+                                        meta.live = want_live;
+                                        changed = true;
+                                    }
+                                    if done && meta.finished_at.is_none() {
+                                        meta.finished_at = Some(crate::model::now_ms());
+                                        changed = true;
+                                    }
+                                    if done
+                                        && let Some(summary) = snap.final_summary
+                                        && !summary.is_empty()
+                                        && (tool.output.trim().is_empty()
+                                            || tool.output.contains("conversationId"))
+                                    {
+                                        tool.output = summary;
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    thread.mark_block_dirty(block_idx);
+                                    thread.invalidate_transcript();
+                                    if done {
+                                        s.save_soon(cx);
+                                    }
+                                    cx.notify();
+                                }
+                                !done
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }
+                cx.background_executor().timer(Duration::from_millis(800)).await;
+            }
+            let _ = weak.update(cx, |s, cx| {
+                s.tailed_subagents.remove(&key);
+                if let Some(thread) = s
+                    .projects
+                    .iter_mut()
+                    .flat_map(|p| p.threads.iter_mut())
+                    .find(|t| t.id == thread_id)
+                    && let Some(block_idx) = thread
+                        .blocks
+                        .iter()
+                        .rposition(|b| matches!(b, Block::Tool(t) if t.id == tool_call_id))
+                    && let Some(Block::Tool(tool)) = thread.blocks.get_mut(block_idx)
+                    && let Some(meta) = tool.subagent.as_mut()
+                    && meta.live
+                {
+                    meta.live = false;
+                    meta.finished_at.get_or_insert_with(crate::model::now_ms);
+                    thread.mark_block_dirty(block_idx);
+                    thread.invalidate_transcript();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     /// Change this project's default for threads created from now on. Existing
     /// threads keep their persisted snapshot and therefore never change agent
@@ -3496,6 +3881,8 @@ impl Workspace {
                     | crate::companion::CompanionReadyState::DocsStale { .. }
             )
         );
+        let project_name = crate::model::folder_name(&folder);
+        let active_thread_id = self.current_thread().map_or(0, |t| t.id);
         crate::companion::set_indexing_docs(&folder, true);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -3505,10 +3892,32 @@ impl Workspace {
                     crate::companion::run_headless_doc_index(spec, folder, update_only).await
                 })
                 .await;
-            if let Err(err) = result {
-                eprintln!("chat: companion doc indexing failed: {err}");
-            }
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(_) => s.dispatch_notification(
+                        active_thread_id,
+                        crate::settings::NotificationKind::Done,
+                        "Companion index updated".into(),
+                        &project_name,
+                        "Background docs refreshed cleanly.".into(),
+                        false,
+                        cx,
+                    ),
+                    Err(err) => {
+                        eprintln!("chat: companion doc indexing failed: {err}");
+                        s.dispatch_notification(
+                            active_thread_id,
+                            crate::settings::NotificationKind::Error,
+                            "Companion re-index failed".into(),
+                            &project_name,
+                            err,
+                            false,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -3525,6 +3934,8 @@ impl Workspace {
         let Some(spec) = self.headless_index_agent_spec() else {
             return;
         };
+        let project_name = crate::model::folder_name(&root);
+        let active_thread_id = self.current_thread().map_or(0, |t| t.id);
         crate::companion::set_indexing_docs(&root, true);
         cx.notify();
         let root_for_cache = root.clone();
@@ -3535,11 +3946,33 @@ impl Workspace {
                     crate::companion::run_headless_primary_doc_index(spec, root, update_only).await
                 })
                 .await;
-            if let Err(err) = result {
-                eprintln!("chat: primary doc indexing failed: {err}");
-            }
             side::invalidate_codebase_index_ui_cache(&root_for_cache);
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(_) => s.dispatch_notification(
+                        active_thread_id,
+                        crate::settings::NotificationKind::Done,
+                        "Codebase index updated".into(),
+                        &project_name,
+                        "Background docs refreshed cleanly.".into(),
+                        false,
+                        cx,
+                    ),
+                    Err(err) => {
+                        eprintln!("chat: primary doc indexing failed: {err}");
+                        s.dispatch_notification(
+                            active_thread_id,
+                            crate::settings::NotificationKind::Error,
+                            "Background re-index failed".into(),
+                            &project_name,
+                            err,
+                            false,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -3882,7 +4315,10 @@ impl Workspace {
 
     /// Start the thread's agent and fold its events into the thread as they arrive.
     fn connect(&mut self, project: usize, thread: usize, cx: &mut Context<Self>) {
-        let base_cwd = self.projects[project].path.clone().unwrap_or_else(Settings::scratch);
+        let base_cwd = self.projects[project]
+            .path
+            .clone()
+            .unwrap_or_else(|| self.ensure_conversation_scratch(project, thread));
         let extra = self.projects[project].folders.clone();
         let roots = self.projects[project].roots();
         let project_path = self.projects[project].path.as_deref();
@@ -4449,9 +4885,27 @@ impl Workspace {
                 _ => None,
             }
         };
+        let tool_event_id = match &event {
+            Event::Tool { id, .. } => Some(id.clone()),
+            _ => None,
+        };
         if !auto_answered {
             thread.apply(event);
         }
+        let subagent_to_tail = tool_event_id.and_then(|tool_call_id| {
+            let turn_start = thread.active_turn_start().unwrap_or(0);
+            thread.blocks[turn_start..]
+                .iter()
+                .rev()
+                .find_map(|b| match b {
+                    Block::Tool(t) if t.id == tool_call_id => t
+                        .subagent
+                        .as_ref()
+                        .and_then(|m| m.agent_id.clone())
+                        .map(|agent_id| (tool_call_id.clone(), agent_id)),
+                    _ => None,
+                })
+        });
         if is_ready {
             Self::sync_thread_work_mode(thread);
         }
@@ -4490,6 +4944,9 @@ impl Workspace {
             self.dispatch_notification(id, kind, title, &project_name, body, seen, cx);
         }
         // A mission waiting on turns counts this one; an empty mailbox may get one.
+        if let Some((tool_call_id, agent_id)) = subagent_to_tail {
+            self.maybe_tail_subagent(id, tool_call_id, agent_id, cx);
+        }
         if started_busy {
             self.auto_pin_active_thread(id);
         }
@@ -4689,13 +5146,35 @@ impl Workspace {
             {
                 let _ = crate::trace_learning::record_turn(&metrics);
                 if let (Some(store), Some((root_key, score, _))) = (&self.store, &turn_feedback) {
+                    let now = crate::model::now_ms();
                     let _ = crate::ace_memory::reflect_high_signal_turn(
                         store,
                         std::path::Path::new(root_key),
                         &metrics,
                         *score,
-                        crate::model::now_ms(),
+                        now,
                     );
+                    if let Some(turn_blocks) = self
+                        .projects
+                        .iter()
+                        .flat_map(|p| &p.threads)
+                        .find(|t| t.id == id)
+                        .and_then(|t| {
+                            let start = t
+                                .blocks
+                                .iter()
+                                .rposition(|b| matches!(b, crate::model::Block::User(_)))
+                                .unwrap_or(0);
+                            t.blocks.get(start..)
+                        })
+                    {
+                        let _ = crate::ace_memory::record_turn_fixes(
+                            store,
+                            std::path::Path::new(root_key),
+                            turn_blocks,
+                            now,
+                        );
+                    }
                     self.refresh_self_improvement_cache(root_key);
                 }
             }
@@ -6250,6 +6729,16 @@ impl Workspace {
             return;
         }
         let trimmed_cmd = text.trim();
+        if trimmed_cmd == "/btw" || trimmed_cmd.starts_with("/btw ") {
+            let question = trimmed_cmd
+                .strip_prefix("/btw")
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_owned);
+            self.clear_composer_after_command(window, cx);
+            self.open_side_question(question, window, cx);
+            return;
+        }
         if !steer_now && trimmed_cmd == "/purge" {
             self.clear_composer_after_command(window, cx);
             self.purge_dead_context(cx);
@@ -6424,6 +6913,14 @@ impl Workspace {
         } else {
             None
         };
+        if let (Some(store), Some(root)) = (&self.store, self.projects[project].path.as_deref()) {
+            let _ = crate::ace_memory::record_user_standing_rule(
+                store,
+                root,
+                &shown,
+                crate::model::now_ms(),
+            );
+        }
         if let Some(root) = root_for_checkpoint {
             self.next_checkpoint_generation = self.next_checkpoint_generation.wrapping_add(1);
             let generation = self.next_checkpoint_generation;
@@ -6824,6 +7321,14 @@ impl Workspace {
         } else {
             None
         };
+        if let (Some(store), Some(root)) = (&self.store, self.projects[project].path.as_deref()) {
+            let _ = crate::ace_memory::record_user_standing_rule(
+                store,
+                root,
+                &shown,
+                crate::model::now_ms(),
+            );
+        }
         if let Some(root) = root_for_checkpoint {
             self.next_checkpoint_generation = self.next_checkpoint_generation.wrapping_add(1);
             let generation = self.next_checkpoint_generation;
@@ -7613,7 +8118,11 @@ impl Workspace {
     fn open_terminal(&mut self, pointer_opened: bool, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.active_roots();
         if roots.len() < 2 {
-            let cwd = roots.into_iter().next().unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())));
+            let cwd = roots
+                .into_iter()
+                .next()
+                .or_else(|| self.conversation_scratch_existing(self.project, self.thread))
+                .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())));
             return self.open(TabKind::Terminal(cwd), cx);
         }
         let weak = cx.weak_entity();
@@ -9913,4 +10422,355 @@ fn choice_values(kind: &agent::QuestionKind) -> Vec<String> {
         agent::QuestionKind::Yes => vec!["true".into(), "false".into()],
         _ => Vec::new(),
     }
+}
+
+/// Clean up an isolated scratch directory, returning relative names moved.
+fn non_clobbering_dest(dst_dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+    let direct = dst_dir.join(file_name);
+    if !direct.exists() {
+        return direct;
+    }
+    let name_path = Path::new(file_name);
+    let stem = name_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_name.to_string_lossy().into_owned());
+    let ext = name_path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let first = dst_dir.join(format!("{stem}-from-conversation{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=999 {
+        let candidate = dst_dir.join(format!("{stem}-from-conversation-{n}{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dst_path)?;
+        } else {
+            std::fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Move top-level files and folders created inside a pathless conversation's
+/// isolated scratch directory into `dst_dir`, preserving existing files in
+/// `dst_dir` by suffixing conflicts and returning the relative destination names.
+fn transfer_scratch_files(src_dir: &Path, dst_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return Vec::new();
+    };
+    let mut moved = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store" {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        if name_str == ".git" && dst_dir.join(".git").exists() {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = non_clobbering_dest(dst_dir, &name);
+        let ok = std::fs::rename(&src_path, &dst_path).is_ok() || {
+            let copied = if src_path.is_dir() {
+                copy_dir_all(&src_path, &dst_path)
+            } else {
+                std::fs::copy(&src_path, &dst_path).map(|_| ())
+            };
+            if copied.is_ok() {
+                let _ = if src_path.is_dir() {
+                    std::fs::remove_dir_all(&src_path)
+                } else {
+                    std::fs::remove_file(&src_path)
+                };
+                true
+            } else {
+                false
+            }
+        };
+        if ok {
+            let rel = dst_path
+                .file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(&name));
+            moved.push(rel);
+        }
+    }
+    moved.sort();
+    let _ = std::fs::remove_dir(src_dir);
+    moved
+}
+
+#[cfg(test)]
+mod conversation_move_tests {
+    use super::transfer_scratch_files;
+    use std::path::PathBuf;
+
+    #[test]
+    fn transfers_scratch_files_without_clobbering_existing_project_files() {
+        let base = std::env::temp_dir().join(format!(
+            "chat-conv-move-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = base.join("scratch");
+        let dst = base.join("project");
+        std::fs::create_dir_all(src.join("docs")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        std::fs::write(src.join("BLUEPRINT.md"), "# Blueprint").unwrap();
+        std::fs::write(src.join("docs/arch.md"), "architecture").unwrap();
+        std::fs::write(src.join("README.md"), "from conversation").unwrap();
+        std::fs::write(src.join(".DS_Store"), "junk").unwrap();
+        std::fs::write(dst.join("README.md"), "existing project readme").unwrap();
+
+        let moved = transfer_scratch_files(&src, &dst);
+        assert_eq!(
+            moved,
+            vec![
+                PathBuf::from("BLUEPRINT.md"),
+                PathBuf::from("README-from-conversation.md"),
+                PathBuf::from("docs"),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(dst.join("BLUEPRINT.md")).unwrap(), "# Blueprint");
+        assert_eq!(std::fs::read_to_string(dst.join("docs/arch.md")).unwrap(), "architecture");
+        assert_eq!(std::fs::read_to_string(dst.join("README.md")).unwrap(), "existing project readme");
+        assert_eq!(
+            std::fs::read_to_string(dst.join("README-from-conversation.md")).unwrap(),
+            "from conversation"
+        );
+        assert!(!src.exists(), "empty scratch dir should be cleaned up after transfer");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_antigravity_subagent_transcript_steps_and_completion() {
+        let dir = std::env::temp_dir().join(format!(
+            "chat-subagent-transcript-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        let lines = [
+            r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"Build Phase 2"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"update_focus","args":{"focus":"\"Creating D1 migrations\""}},{"name":"write_file","args":{"Path":"\"/repo/migrations/002_categories.sql\""}},{"name":"run_command","args":{"toolSummary":"\"Run worker typecheck\"","CommandLine":"\"npm run typecheck\""}}]}"#,
+            r#"{"step_index":2,"type":"GENERIC","status":"DONE","content":"OK"}"#,
+            r#"{"step_index":3,"type":"GENERIC","status":"DONE","content":"Wrote file"}"#,
+            r#"{"step_index":4,"type":"GENERIC","status":"DONE","exit_code":0,"content":"0 errors"}"#,
+            r#"{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","response":"Phase 2 complete and verified.","tool_calls":[]}"#,
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+
+        let snap = super::parse_antigravity_transcript(&path).expect("transcript parses");
+        assert_eq!(snap.focus.as_deref(), Some("Creating D1 migrations"));
+        assert_eq!(snap.steps.len(), 2);
+        assert_eq!(snap.steps[0].label, "002_categories.sql");
+        assert_eq!(snap.steps[0].kind, crate::agent::Kind::Edit);
+        assert_eq!(snap.steps[0].status, crate::agent::Status::Done);
+        assert_eq!(snap.steps[1].label, "Run worker typecheck");
+        assert_eq!(snap.steps[1].kind, crate::agent::Kind::Execute);
+        assert_eq!(snap.steps[1].status, crate::agent::Status::Done);
+        assert!(snap.is_done);
+        assert_eq!(
+            snap.final_summary.as_deref(),
+            Some("Phase 2 complete and verified.")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn is_safe_subagent_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn antigravity_subagent_transcript_path(agent_id: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let brain = PathBuf::from(home)
+        .join(".gemini")
+        .join("antigravity")
+        .join("brain");
+    if !brain.is_dir() {
+        return None;
+    }
+    Some(
+        brain
+            .join(agent_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    )
+}
+
+#[derive(Debug, Default)]
+struct SubagentTranscriptSnapshot {
+    focus: Option<String>,
+    steps: Vec<crate::model::SubagentStep>,
+    is_done: bool,
+    final_summary: Option<String>,
+}
+
+fn unquote_transcript_arg(val: &serde_json::Value) -> Option<String> {
+    let raw = val.as_str()?;
+    let trimmed = raw.trim();
+    if let Ok(unquoted) = serde_json::from_str::<String>(trimmed) {
+        let s = unquoted.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    } else {
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+}
+
+fn parse_antigravity_transcript(path: &Path) -> Option<SubagentTranscriptSnapshot> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut snap = SubagentTranscriptSnapshot::default();
+    let mut pending_indices: Vec<Option<usize>> = Vec::new();
+    let mut last_planner_done = false;
+    let mut last_planner_had_tools = false;
+    let mut sent_report = false;
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let kind_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match kind_type {
+            "PLANNER_RESPONSE" => {
+                pending_indices.clear();
+                let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                last_planner_done = status == "DONE";
+                if let Some(resp) = v.get("response").and_then(|r| r.as_str()).map(str::trim)
+                    && !resp.is_empty()
+                {
+                    snap.final_summary = Some(resp.to_string());
+                }
+                let tool_calls = v
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                last_planner_had_tools = !tool_calls.is_empty();
+                for call in tool_calls {
+                    let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                    let args = call.get("args");
+                    if name == "update_focus" {
+                        if let Some(focus) = args.and_then(|a| a.get("focus")).and_then(unquote_transcript_arg) {
+                            snap.focus = Some(focus);
+                        }
+                        pending_indices.push(None);
+                        continue;
+                    }
+                    if name == "send_message" {
+                        if let Some(msg) = args.and_then(|a| a.get("Message")).and_then(unquote_transcript_arg) {
+                            snap.final_summary = Some(msg);
+                        }
+                        sent_report = true;
+                        pending_indices.push(None);
+                        continue;
+                    }
+                    let (tool_kind, label) = match name {
+                        "run_command" => {
+                            let summary = args
+                                .and_then(|a| a.get("toolSummary"))
+                                .and_then(unquote_transcript_arg)
+                                .or_else(|| {
+                                    args.and_then(|a| a.get("CommandLine"))
+                                        .and_then(unquote_transcript_arg)
+                                })
+                                .unwrap_or_else(|| "Run command".to_string());
+                            (crate::agent::Kind::Execute, summary)
+                        }
+                        "read_file" => {
+                            let path_str = args
+                                .and_then(|a| a.get("Path"))
+                                .and_then(unquote_transcript_arg)
+                                .map(|p| crate::model::folder_name(Path::new(&p)))
+                                .unwrap_or_else(|| "file".to_string());
+                            (crate::agent::Kind::Read, path_str)
+                        }
+                        "edit_file" | "write_file" => {
+                            let path_str = args
+                                .and_then(|a| a.get("Path"))
+                                .and_then(unquote_transcript_arg)
+                                .map(|p| crate::model::folder_name(Path::new(&p)))
+                                .unwrap_or_else(|| "file".to_string());
+                            (crate::agent::Kind::Edit, path_str)
+                        }
+                        "search_web" => {
+                            let q = args
+                                .and_then(|a| a.get("query"))
+                                .and_then(unquote_transcript_arg)
+                                .unwrap_or_else(|| "web".to_string());
+                            (crate::agent::Kind::Search, q)
+                        }
+                        other if !other.is_empty() => (crate::agent::Kind::Other, other.to_string()),
+                        _ => {
+                            pending_indices.push(None);
+                            continue;
+                        }
+                    };
+                    let idx = snap.steps.len();
+                    snap.steps.push(crate::model::SubagentStep {
+                        label,
+                        kind: tool_kind,
+                        status: crate::agent::Status::Running,
+                        detail: String::new(),
+                    });
+                    pending_indices.push(Some(idx));
+                }
+            }
+            "GENERIC" => {
+                let exit_code = v.get("exit_code").and_then(|c| c.as_i64());
+                let step_status = if exit_code.is_some_and(|c| c != 0) {
+                    crate::agent::Status::Failed
+                } else {
+                    crate::agent::Status::Done
+                };
+                if !pending_indices.is_empty()
+                    && let Some(step_idx) = pending_indices.remove(0)
+                    && let Some(step) = snap.steps.get_mut(step_idx)
+                {
+                    step.status = step_status;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Mark finished once the sub-agent finished a response with no pending tool calls
+    // (or sent its final report back to the parent and all tool results arrived).
+    snap.is_done = (last_planner_done && !last_planner_had_tools)
+        || (sent_report && pending_indices.is_empty());
+    Some(snap)
 }
