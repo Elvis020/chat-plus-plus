@@ -74,6 +74,45 @@ pub struct TurnDiffSummary {
     pub files: Vec<TurnFileStat>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentStep {
+    pub label: String,
+    pub kind: Kind,
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentMeta {
+    /// Parent tool call ID when this call ran inside a sub-agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Sub-agent role / display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Task brief / prompt given to the sub-agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Background sub-agent conversation or agent ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Epoch ms when this sub-agent call started / finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+    /// True while a background sub-agent transcript is actively being tailed.
+    #[serde(default)]
+    pub live: bool,
+    /// Latest live focus or thinking summary from a background sub-agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    /// Live steps tailed from a background sub-agent transcript.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<SubagentStep>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
@@ -85,6 +124,9 @@ pub struct ToolCall {
     /// Files the call read or touched.
     #[serde(default)]
     pub locations: Vec<PathBuf>,
+    /// Sub-agent delegation & live progress metadata (omitted for normal tools).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SubagentMeta>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1614,6 +1656,7 @@ impl Thread {
                             diffs: Vec::new(),
                             output: String::new(),
                             locations: Vec::new(),
+                            subagent: None,
                         }));
                         self.blocks.len() - 1
                     }
@@ -1637,6 +1680,29 @@ impl Thread {
                 }
                 if let Some(locations) = patch.locations {
                     tool.locations = locations;
+                }
+                let has_subagent_patch = patch.parent_id.is_some()
+                    || patch.subagent_role.is_some()
+                    || patch.subagent_prompt.is_some()
+                    || patch.subagent_id.is_some();
+                if has_subagent_patch || tool.subagent.is_some() {
+                    let meta = tool.subagent.get_or_insert_with(SubagentMeta::default);
+                    meta.started_at.get_or_insert_with(now_ms);
+                    if let Some(parent_id) = patch.parent_id {
+                        meta.parent_id = Some(parent_id);
+                    }
+                    if let Some(role) = patch.subagent_role {
+                        meta.role = Some(role);
+                    }
+                    if let Some(prompt) = patch.subagent_prompt {
+                        meta.prompt = Some(prompt);
+                    }
+                    if let Some(agent_id) = patch.subagent_id {
+                        meta.agent_id = Some(agent_id);
+                    }
+                    if matches!(tool.status, Status::Done | Status::Failed) && !meta.live {
+                        meta.finished_at.get_or_insert_with(now_ms);
+                    }
                 }
                 let finished = matches!(tool.status, Status::Done | Status::Failed);
                 let tool_id = tool.id.clone();
@@ -3686,7 +3752,7 @@ impl Project {
     pub fn chats() -> Self {
         Self {
             id: next_project_id(),
-            name: "Chats".into(),
+            name: "Conversations".into(),
             path: None,
             folders: Vec::new(),
             emoji: default_project_emoji(None),
@@ -4967,6 +5033,7 @@ mod tests {
                 diffs: Vec::new(),
                 output,
                 locations: Vec::new(),
+                subagent: None,
             }),
             Block::Text("The build failed.".into()),
         ];
@@ -4988,6 +5055,7 @@ mod tests {
                 diffs: Vec::new(),
                 output: "raw tool output with ghp_private".into(),
                 locations: Vec::new(),
+                subagent: None,
             }),
         ];
         let digest = brief(&blocks, &[], "Claude Code", "Codex");
@@ -6280,6 +6348,7 @@ mod tests {
             }],
             output: String::new(),
             locations: Vec::new(),
+            subagent: None,
         }));
         t.blocks.push(Block::Text("First reply.".into()));
         t.blocks.push(Block::TurnEnded { at: 2_000, worked_ms: 1_000 });
@@ -6304,6 +6373,7 @@ mod tests {
             diffs: Vec::new(),
             output: String::new(),
             locations: Vec::new(),
+            subagent: None,
         }));
         t.blocks.push(Block::Permission(Permission {
             id: 9,
@@ -6424,6 +6494,7 @@ mod tests {
                 diffs: Vec::new(),
                 output: String::new(),
                 locations: Vec::new(),
+                subagent: None,
             }),
             Block::Tool(ToolCall {
                 id: "t2".into(),
@@ -6433,6 +6504,7 @@ mod tests {
                 diffs: Vec::new(),
                 output: String::new(),
                 locations: Vec::new(),
+                subagent: None,
             }),
             Block::Tool(ToolCall {
                 id: "t3".into(),
@@ -6442,6 +6514,7 @@ mod tests {
                 diffs: Vec::new(),
                 output: String::new(),
                 locations: Vec::new(),
+                subagent: None,
             }),
             Block::Tool(ToolCall {
                 id: "t4".into(),
@@ -6451,6 +6524,7 @@ mod tests {
                 diffs: Vec::new(),
                 output: String::new(),
                 locations: Vec::new(),
+                subagent: None,
             }),
             Block::Tool(ToolCall {
                 id: "t5".into(),
@@ -6460,6 +6534,7 @@ mod tests {
                 diffs: Vec::new(),
                 output: String::new(),
                 locations: Vec::new(),
+                subagent: None,
             }),
         ];
         let mut rec = TurnRecord {

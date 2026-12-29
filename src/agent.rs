@@ -516,6 +516,14 @@ pub struct ToolPatch {
     pub output: Option<String>,
     /// Files the call read or touched.
     pub locations: Option<Vec<PathBuf>>,
+    /// Parent tool call ID when this call ran inside a sub-agent.
+    pub parent_id: Option<String>,
+    /// Sub-agent role / display label extracted from `raw_input`.
+    pub subagent_role: Option<String>,
+    /// Sub-agent task prompt / brief extracted from `raw_input`.
+    pub subagent_prompt: Option<String>,
+    /// Background sub-agent conversation/agent ID extracted from `raw_output` or output text.
+    pub subagent_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1037,7 +1045,16 @@ are drawn. Do this only when seeing the image helps the user, not for every imag
 
 When the prompt names a specific file or module, read it first and avoid reading other files unless a missing symbol \
 or type requires it. Batch independent tool calls, run one targeted verification command, and report pre-existing \
-failures outside the requested module briefly without investigating them unless asked.";
+failures outside the requested module briefly without investigating them unless asked.
+
+When fixing a UI, styling, layout-shift, or state issue, search and apply the fix consistently across all sibling \
+routes, views, and variants (desktop, mobile, admin, sub-stores) in one pass and verify before reporting done—never \
+patch only one screen and leave siblings out of sync. Obey any project `DESIGN.md` and standing user rules without \
+making the user repeat preferences.
+
+When guiding external setup (Cloudflare, Telegram, OAuth, webhooks, secrets/env vars), give one complete end-to-end \
+checklist in a single reply—including exact dashboard paths, copy-paste commands, and local `.env`/`.dev.vars` \
+parity—instead of drip-feeding one variable per turn.";
 
 /// Session-level override authorizing explicit git commit, push, and PR actions
 /// inside Chat even when global `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` forbids them.
@@ -1623,7 +1640,7 @@ async fn run(
                     // The request also describes its tool call, sometimes for the first time.
                     let _ = events.unbounded_send(Event::Tool {
                         id: request.tool_call.tool_call_id.to_string(),
-                        patch: patch(request.tool_call.fields),
+                        patch: patch(request.tool_call.fields, request.tool_call.meta.as_ref()),
                     });
                     Ok(())
                 }
@@ -2288,7 +2305,131 @@ fn map_tool_kind(k: ToolKind) -> Kind {
     }
 }
 
-fn patch(fields: ToolCallUpdateFields) -> ToolPatch {
+fn non_empty_str(val: Option<&serde_json::Value>) -> Option<String> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn extract_parent_id(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+    raw_input: Option<&serde_json::Value>,
+) -> Option<String> {
+    const KEYS: [&str; 6] = [
+        "parentToolUseId",
+        "parent_tool_use_id",
+        "parentToolCallId",
+        "parent_tool_call_id",
+        "subagentToolCallId",
+        "parent_id",
+    ];
+    if let Some(m) = meta {
+        for key in KEYS {
+            if let Some(id) = non_empty_str(m.get(key)) {
+                return Some(id);
+            }
+        }
+    }
+    if let Some(raw) = raw_input {
+        for key in KEYS {
+            if let Some(id) = non_empty_str(raw.get(key)) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn is_subagent_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    lower.contains("invoke_subagent")
+        || lower.contains("spawn_subagent")
+        || lower.contains("call_subagent")
+        || lower.contains("spawn_agent")
+        || lower.contains("wait_agent")
+        || lower.contains("delegate_companion_edit")
+        || lower.starts_with("subagent:")
+        || lower.starts_with("subagent ")
+        || lower.starts_with("sub-agent:")
+        || lower.starts_with("sub-agent ")
+        || lower.starts_with("agent(")
+        || lower.starts_with("agent:")
+        || lower.starts_with("task(")
+        || lower.starts_with("task:")
+}
+
+fn extract_subagent_input(
+    title: Option<&str>,
+    raw_input: Option<&serde_json::Value>,
+) -> (Option<String>, Option<String>) {
+    let Some(raw) = raw_input else {
+        return (None, None);
+    };
+    let looks_like_subagent = title.is_some_and(is_subagent_title)
+        || raw.get("subagent_type").is_some()
+        || raw.get("agent_type").is_some()
+        || (raw.get("Role").is_some() && raw.get("Prompt").is_some())
+        || (raw.get("TypeName").is_some() && raw.get("Prompt").is_some());
+    if !looks_like_subagent {
+        return (None, None);
+    }
+    let role = non_empty_str(raw.get("Role"))
+        .or_else(|| non_empty_str(raw.get("role")))
+        .or_else(|| non_empty_str(raw.get("description")))
+        .or_else(|| non_empty_str(raw.get("subagent_type")))
+        .or_else(|| non_empty_str(raw.get("agent_type")))
+        .or_else(|| non_empty_str(raw.get("TypeName")))
+        .or_else(|| non_empty_str(raw.get("name")));
+    let prompt = non_empty_str(raw.get("Prompt"))
+        .or_else(|| non_empty_str(raw.get("prompt")))
+        .or_else(|| non_empty_str(raw.get("message")))
+        .or_else(|| non_empty_str(raw.get("task")))
+        .or_else(|| non_empty_str(raw.get("instructions")));
+    (role, prompt)
+}
+
+fn extract_subagent_id_from_text(text: &str) -> Option<String> {
+    for needle in ["conversationId", "conversation_id", "agent_id", "agentId"] {
+        let Some(pos) = text.find(needle) else {
+            continue;
+        };
+        let rest = text[pos + needle.len()..]
+            .trim_start_matches(['"', '\'', ':', '=', ' ']);
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if token.len() >= 8 {
+            return Some(token);
+        }
+    }
+    None
+}
+
+fn extract_subagent_id(
+    raw_output: Option<&serde_json::Value>,
+    output: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = raw_output {
+        for key in ["conversationId", "conversation_id", "agent_id", "agentId"] {
+            if let Some(id) = non_empty_str(raw.get(key)) {
+                return Some(id);
+            }
+        }
+        if let Some(s) = raw.as_str()
+            && let Some(id) = extract_subagent_id_from_text(s)
+        {
+            return Some(id);
+        }
+    }
+    output.and_then(extract_subagent_id_from_text)
+}
+
+fn patch(
+    fields: ToolCallUpdateFields,
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> ToolPatch {
     let (mut diffs, mut output) = (None, None);
     if let Some(content) = fields.content {
         let mut found = Vec::new();
@@ -2307,6 +2448,10 @@ fn patch(fields: ToolCallUpdateFields) -> ToolPatch {
         diffs = Some(found);
         output = Some(said);
     }
+    let parent_id = extract_parent_id(meta, fields.raw_input.as_ref());
+    let (subagent_role, subagent_prompt) =
+        extract_subagent_input(fields.title.as_deref(), fields.raw_input.as_ref());
+    let subagent_id = extract_subagent_id(fields.raw_output.as_ref(), output.as_deref());
     ToolPatch {
         title: fields.title,
         kind: fields.kind.map(map_tool_kind),
@@ -2320,6 +2465,10 @@ fn patch(fields: ToolCallUpdateFields) -> ToolPatch {
         diffs,
         output,
         locations: fields.locations.map(|l| l.into_iter().map(|l| l.path).collect()),
+        parent_id,
+        subagent_role,
+        subagent_prompt,
+        subagent_id,
     }
 }
 
@@ -2369,7 +2518,10 @@ fn translate(update: SessionUpdate) -> Option<Event> {
             {
                 return Some(Event::Plan(plan));
             }
-            Event::Tool { id: update.tool_call_id.to_string(), patch: patch(update.fields) }
+            Event::Tool {
+                id: update.tool_call_id.to_string(),
+                patch: patch(update.fields, update.meta.as_ref()),
+            }
         }
         SessionUpdate::ToolCallUpdate(update) => {
             if let Some(plan) = update
@@ -2380,7 +2532,10 @@ fn translate(update: SessionUpdate) -> Option<Event> {
             {
                 return Some(Event::Plan(plan));
             }
-            Event::Tool { id: update.tool_call_id.to_string(), patch: patch(update.fields) }
+            Event::Tool {
+                id: update.tool_call_id.to_string(),
+                patch: patch(update.fields, update.meta.as_ref()),
+            }
         }
         SessionUpdate::Plan(plan) => Event::Plan(
             plan.entries
@@ -3016,6 +3171,7 @@ mod tests {
         assert!(dev.contains("ztk run"));
     }
 
+    #[cfg(feature = "local-revisit")]
     #[test]
     fn codex_session_config_injects_revisit_guidance_without_clobbering_ztk() {
         let inherited = OsStr::new(r#"{"developer_instructions":"Keep replies brief."}"#);
@@ -3030,6 +3186,7 @@ mod tests {
         assert!(dev.contains("revisit-ui"));
     }
 
+    #[cfg(feature = "local-revisit")]
     #[test]
     fn claude_session_meta_appends_revisit_guidance_when_enabled() {
         let claude = AgentSpec::defaults().into_iter().find(|s| s.uses_claude_adapter()).unwrap();
