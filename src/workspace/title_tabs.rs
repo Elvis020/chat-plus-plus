@@ -131,6 +131,61 @@ impl Workspace {
                             ))
                     })
                     .child(div().flex_1())
+                    .when_some(
+                        (!dashboard && project.path.is_none())
+                            .then(|| self.current_thread().map(|t| (self.project, t.id)))
+                            .flatten(),
+                        |s, (proj_idx, thread_id)| {
+                            s.child(
+                                self.anchor(
+                                    "move-to-project",
+                                    row()
+                                        .id("move-to-project")
+                                        .debug_selector(|| "move-to-project".into())
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .gap(px(5.))
+                                        .items_center()
+                                        .rounded(px(colors.corner(6.)))
+                                        .border_1()
+                                        .border_color(rgb(colors.row_border))
+                                        .bg(Hsla::from(rgb(colors.hover)).opacity(0.6))
+                                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(colors.muted))
+                                        .cursor_pointer()
+                                        .hover(|h| {
+                                            h.bg(rgb(colors.hover))
+                                                .border_color(rgb(colors.border))
+                                                .text_color(rgb(colors.text))
+                                        })
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("Move this conversation and any created files into a project folder")
+                                                .build(w, cx)
+                                        })
+                                        .child(icon(Glyph::FolderPlus).size(px(12.)))
+                                        .child("Move to project")
+                                        .on_click(cx.listener(move |s, _, window, cx| {
+                                            if s.dismissed.take().is_some_and(|(a, at)| {
+                                                a == "move-to-project"
+                                                    && at.elapsed() < Duration::from_millis(400)
+                                            }) {
+                                                return;
+                                            }
+                                            s.open_move_thread_menu(
+                                                proj_idx,
+                                                thread_id,
+                                                Point::default(),
+                                                Some("move-to-project"),
+                                                Corner::TopRight,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                            )
+                        },
+                    )
                     .child(
                         self.anchor(
                             TERMINAL_BUTTON,
@@ -518,7 +573,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let body = match kind {
-            TabKind::Chat => self.chat_view(window, cx),
+            TabKind::Chat => {
+                let main_chat = self.chat_view(window, cx);
+                if let Some(side_q) = self.side_question_view(window, cx) {
+                    row()
+                        .size_full()
+                        .min_w_0()
+                        .child(div().flex_1().min_w_0().h_full().child(main_chat))
+                        .child(side_q)
+                        .into_any_element()
+                } else {
+                    main_chat
+                }
+            }
             TabKind::File(path) => self.file_view(path.clone(), window, cx),
             // With no change to show, the page itself already says why.
             TabKind::Diff(path) => self.diff_view(path.clone(), window, cx),

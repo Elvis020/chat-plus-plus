@@ -1299,6 +1299,7 @@ mod tests {
             }],
             output: String::new(),
             locations: vec![],
+            subagent: None,
         };
         assert_eq!(
             sample_permission("Edit file").guardrail_reason(Some(&outside_tool), &roots),
@@ -1335,6 +1336,7 @@ mod tests {
             ],
             output: String::new(),
             locations: vec![],
+            subagent: None,
         };
         let mut approved = perm.clone();
         approved.chosen = Some("Allow".into());

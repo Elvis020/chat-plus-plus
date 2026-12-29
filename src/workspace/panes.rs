@@ -2139,6 +2139,7 @@ mod tests {
             }],
             output: String::new(),
             locations: Vec::new(),
+            subagent: None,
         }));
         thread.turn_diffs.push(TurnDiffSummary {
             turn_block: 0,

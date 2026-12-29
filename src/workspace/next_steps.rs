@@ -594,6 +594,7 @@ mod tests {
                 new: "b".into(),
             }],
             locations: vec![],
+            subagent: None,
         }));
         t.blocks.push(Block::Text("Updated thread_order.".into()));
 

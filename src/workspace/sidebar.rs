@@ -728,6 +728,7 @@ impl Workspace {
         };
         let pinned = t.is_pinned();
         let archived = t.is_archived();
+        let is_conversation = self.projects[proj_idx].path.is_none();
         let context_limit_reached = self.thread_reached_context_limit(t);
         let pin_limit_reached = !pinned && self.pinned_thread_count() >= 5;
         let thread_id = t.id;
@@ -736,8 +737,34 @@ impl Workspace {
         let build: crate::menu::Builder = Rc::new(move |_: &App| {
             let rename = weak.clone();
             let emoji = weak.clone();
+            let move_proj = weak.clone();
             let toggle = weak.clone();
-            let mut entries = vec![
+            let mut entries = Vec::new();
+            if !archived {
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new(if is_conversation {
+                        "Move to project…"
+                    } else {
+                        "Move to another project…"
+                    })
+                    .icon(Glyph::FolderPlus)
+                    .on_click(move |window, cx| {
+                        let _ = move_proj.update(cx, |s, cx| {
+                            s.open_move_thread_menu(
+                                proj_idx,
+                                thread_id,
+                                position,
+                                None,
+                                Corner::TopLeft,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+                ));
+                entries.push(crate::menu::Entry::Separator);
+            }
+            entries.extend([
                 crate::menu::Entry::Item(
                     crate::menu::Item::new("Rename…")
                         .icon(Glyph::Pencil)
@@ -752,7 +779,7 @@ impl Workspace {
                             let _ = emoji.update(cx, |s, cx| s.open_emoji_picker(proj_idx, position, window, cx));
                         }),
                 ),
-            ];
+            ]);
             if !archived {
                 if !context_limit_reached || pinned {
                     entries.push(crate::menu::Entry::Item(
@@ -807,7 +834,82 @@ impl Workspace {
             "thread-menu",
             position,
             Corner::TopLeft,
-            175.,
+            195.,
+            None,
+            build,
+            window,
+            cx,
+        );
+    }
+
+    /// Popover listing "New folder…" plus all existing folder projects to move
+    /// a conversation (and any files created in its scratch folder) into.
+    pub(super) fn open_move_thread_menu(
+        &mut self,
+        from_proj: usize,
+        thread_id: usize,
+        position: Point<Pixels>,
+        anchor: Option<&'static str>,
+        corner: Corner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<(usize, String, String)> = self
+            .visible_project_indices()
+            .filter(|&pi| pi != from_proj)
+            .filter_map(|pi| {
+                let p = &self.projects[pi];
+                let path = p.path.as_deref()?;
+                Some((pi, p.name.clone(), tilde(path)))
+            })
+            .collect();
+        let is_conversation = self.projects.get(from_proj).is_some_and(|p| p.path.is_none());
+        let weak = cx.weak_entity();
+        let build: crate::menu::Builder = Rc::new(move |_: &App| {
+            let mut entries = vec![crate::menu::Entry::Label(
+                if is_conversation {
+                    "Move conversation to project"
+                } else {
+                    "Move thread to project"
+                }
+                .into(),
+            )];
+            let new_folder = weak.clone();
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::new("New folder…")
+                    .detail("Choose or create")
+                    .icon(Glyph::FolderPlus)
+                    .on_click(move |window, cx| {
+                        let _ = new_folder.update(cx, |s, cx| {
+                            s.move_thread_to_new_folder(from_proj, thread_id, window, cx);
+                        });
+                    }),
+            ));
+            if !targets.is_empty() {
+                entries.push(crate::menu::Entry::Separator);
+                for (target_idx, name, path_label) in &targets {
+                    let move_to = weak.clone();
+                    let ti = *target_idx;
+                    entries.push(crate::menu::Entry::Item(
+                        crate::menu::Item::new(name.clone())
+                            .detail(path_label.clone())
+                            .icon(IconName::Folder)
+                            .on_click(move |window, cx| {
+                                let _ = move_to.update(cx, |s, cx| {
+                                    s.move_thread_to_project(from_proj, thread_id, ti, window, cx);
+                                });
+                            }),
+                    ));
+                }
+            }
+            entries
+        });
+        self.open_popover(
+            true,
+            anchor.unwrap_or("move-thread-menu"),
+            position,
+            corner,
+            260.,
             None,
             build,
             window,
@@ -1614,7 +1716,7 @@ impl Workspace {
             Some(path) => project_hue(colors, path),
             None => colors.blue,
         };
-        let title = if path_project { p.name.clone() } else { "Chats".to_string() };
+        let title = if path_project { p.name.clone() } else { "Conversations".to_string() };
         let ordered: Vec<(Option<Day>, usize)> = if self.has_manual_thread_order(proj_idx) {
             (0..p.threads.len())
                 .filter(|&ti| !p.threads[ti].is_archived())
@@ -1835,7 +1937,7 @@ impl Workspace {
             && !t.unread
             && !t.state.busy()
             && t.last_active().is_some_and(|at| now_ms - at > STALE_THREAD_MS);
-        let proj_label = if p.path.is_some() { p.name.as_str() } else { "Chats" };
+        let proj_label = if p.path.is_some() { p.name.as_str() } else { "Conversations" };
         let state_label = match t.state {
             ThreadState::Running => "Working",
             ThreadState::Waiting => "Waiting for your answer",
@@ -2731,6 +2833,240 @@ impl Workspace {
             }
         }
 
+        let mut conversations_section = col().flex_shrink_0().pt(px(2.)).gap(px(2.));
+        if let Some(conv_proj_idx) = visible_projects
+            .iter()
+            .copied()
+            .find(|&pi| self.projects[pi].path.is_none())
+        {
+            let conv_project = &self.projects[conv_proj_idx];
+            let conv_project_id = conv_project.id;
+            let conv_active = self.project == conv_proj_idx;
+            let conv_matching: Vec<usize> = self
+                .ordered_thread_indices(conv_proj_idx, now)
+                .into_iter()
+                .filter(|&ti| {
+                    let t = &conv_project.threads[ti];
+                    if t.is_pinned() || !active_filter.matches(t) {
+                        return false;
+                    }
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let content_hit = conv_active && hits.and_then(|h| h.get(t.id)).is_some();
+                    content_hit
+                        || !search::find(&t.title, &q).is_empty()
+                        || !search::find("conversations", &q).is_empty()
+                })
+                .collect();
+
+            let show_conv_section =
+                (q.is_empty() && !filter_active) || !conv_matching.is_empty();
+            if !conv_matching.is_empty() && (!q.is_empty() || filter_active) {
+                any_search_match = true;
+            }
+            if show_conv_section {
+                let conv_expanded = if !q.is_empty() || filter_active {
+                    !conv_matching.is_empty()
+                } else {
+                    self.conversations_open
+                };
+                let conv_bounds_store = self.project_bounds.clone();
+                conversations_section = conversations_section.child(
+                    row()
+                        .id("sidebar-conversations-header")
+                        .debug_selector(|| "sidebar-project-0".into())
+                        .relative()
+                        .flex_shrink_0()
+                        .pl(px(14.))
+                        .pr(px(18.))
+                        .pt(px(8.))
+                        .pb(px(4.))
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .text_color(rgb(colors.quiet))
+                        .hover(|s| s.text_color(rgb(colors.text)))
+                        .on_click(cx.listener(|s, _, _, cx| s.toggle_conversations_section(cx)))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    conv_bounds_store.borrow_mut().insert(conv_project_id, bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
+                            row()
+                                .gap(px(5.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::scaled_ui(12.)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("Conversations"),
+                                )
+                                .child(
+                                    icon(if conv_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(px(12.)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("new-conversation")
+                                .debug_selector(|| "new-conversation".into())
+                                .size(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(colors.corner(6.)))
+                                .text_color(rgb(colors.quiet))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .tooltip(|w, cx| {
+                                    Tooltip::new("New conversation · start without a project")
+                                        .build(w, cx)
+                                })
+                                .child(icon(IconName::Plus).size(px(13.)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    s.conversations_open = true;
+                                    s.new_thread_in_project(conv_proj_idx, w, cx);
+                                })),
+                        ),
+                );
+
+                if conv_expanded {
+                    let mut conv_list = col().mx(px(8.)).pb(px(4.)).gap(px(1.));
+                    if conv_matching.is_empty() {
+                        conv_list = conv_list.child(
+                            row()
+                                .id("start-random-conversation")
+                                .h(px(28.))
+                                .px(px(8.))
+                                .gap(px(6.))
+                                .items_center()
+                                .rounded(px(colors.corner(7.)))
+                                .cursor_pointer()
+                                .text_size(px(crate::theme::scaled_ui(12.)))
+                                .text_color(rgb(colors.quiet))
+                                .hover(|s| {
+                                    s.bg(Hsla::from(rgb(colors.hover)).opacity(0.65))
+                                        .text_color(rgb(colors.text))
+                                })
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.conversations_open = true;
+                                    s.new_thread_in_project(conv_proj_idx, w, cx);
+                                }))
+                                .child(icon(Glyph::Message).size(px(12.)))
+                                .child("Start a random idea…"),
+                        );
+                    } else {
+                        let has_overflow = q.is_empty()
+                            && !filter_active
+                            && conv_matching.len() > INITIAL_PROJECT_THREADS;
+                        let show_all = !has_overflow
+                            || self.expanded_project_threads.contains(&conv_project_id);
+                        let shown_indices: Vec<usize> = if show_all {
+                            conv_matching.clone()
+                        } else {
+                            partition_project_threads(
+                                &conv_matching,
+                                conv_active.then_some(self.thread),
+                                false,
+                            )
+                            .0
+                        };
+                        let shown_ids: Vec<usize> = shown_indices
+                            .iter()
+                            .map(|&ti| conv_project.threads[ti].id)
+                            .collect();
+                        let can_drag =
+                            q.is_empty() && !filter_active && shown_indices.len() > 1;
+                        let conv_scope = ThreadDragScope::Project(conv_project_id);
+                        for (idx, ti) in shown_indices.into_iter().enumerate() {
+                            let drag = can_drag.then(|| ThreadRowDrag {
+                                scope: conv_scope,
+                                prev_id: idx
+                                    .checked_sub(1)
+                                    .and_then(|j| shown_ids.get(j).copied()),
+                                next_id: shown_ids.get(idx + 1).copied(),
+                            });
+                            let (entry, _) = self.render_sidebar_thread_entry(
+                                colors,
+                                active_row_bg,
+                                conv_proj_idx,
+                                ti,
+                                false,
+                                false,
+                                drag,
+                                pinned_count,
+                                now_ms,
+                                hits,
+                                cx,
+                            );
+                            conv_list = conv_list.child(entry);
+                        }
+                        if has_overflow {
+                            let hidden_count = conv_matching.len() - INITIAL_PROJECT_THREADS;
+                            conv_list = conv_list.child(
+                                row()
+                                    .id("conversations-show-more")
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .items_center()
+                                    .rounded(px(colors.corner(7.)))
+                                    .cursor_pointer()
+                                    .text_size(px(crate::theme::scaled_ui(12.)))
+                                    .text_color(rgb(colors.quiet))
+                                    .hover(|s| {
+                                        s.bg(Hsla::from(rgb(colors.hover)).opacity(0.65))
+                                            .text_color(rgb(colors.text))
+                                    })
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.toggle_project_threads(conv_proj_idx, cx);
+                                    }))
+                                    .child(if show_all {
+                                        "Show less".to_string()
+                                    } else {
+                                        format!("Show {hidden_count} more")
+                                    }),
+                            );
+                        }
+                    }
+                    conv_list = conv_list.on_drop(cx.listener(
+                        move |s, d: &DraggedThread, _, cx| {
+                            let Some(slot) = s.thread_drop_slot.take() else {
+                                return;
+                            };
+                            if slot.scope == ThreadDragScope::Project(conv_project_id)
+                                && slot.scope == d.scope
+                                && slot.dragged_id == d.thread_id
+                            {
+                                s.reorder_project_thread(
+                                    conv_project_id,
+                                    slot.dragged_id,
+                                    slot.target_id,
+                                    slot.below,
+                                    cx,
+                                );
+                            } else {
+                                cx.notify();
+                            }
+                        },
+                    ));
+                    conversations_section = conversations_section.child(conv_list);
+                }
+            }
+        }
+
         let projects_open = if !q.is_empty() || filter_active {
             true
         } else {
@@ -2832,7 +3168,7 @@ impl Workspace {
         if projects_open || projects_closing {
         for (visible_index, proj_idx) in visible_projects.iter().copied().enumerate() {
             let p = &self.projects[proj_idx];
-            if !active_filter.matches_project(p.path.as_deref()) {
+            if p.path.is_none() || !active_filter.matches_project(p.path.as_deref()) {
                 continue;
             }
             let active_project = self.project == proj_idx;
@@ -2894,11 +3230,11 @@ impl Workspace {
                 }
             });
 
-            let title_label = if path_project { p.name.clone() } else { "Chats".to_string() };
+            let title_label = if path_project { p.name.clone() } else { "Conversations".to_string() };
             let tip = match &p.path {
                 Some(path) if p.folders.is_empty() => format!("{} · {}", p.name, tilde(path)),
                 Some(path) => format!("{} · {} and {} more", p.name, tilde(path), p.folders.len()),
-                None => "Chats · not tied to a project".to_string(),
+                None => "Conversations · not tied to a project".to_string(),
             };
             let bounds_store = self.project_bounds.clone();
             let folder_icon: Icon = if path_project {
@@ -3540,7 +3876,7 @@ impl Workspace {
                     let pinned = t.is_pinned();
                     let can_pin = !t.is_archived() && (!self.thread_reached_context_limit(t) || pinned);
                     let pin_limit_reached = !pinned && pinned_count >= 5;
-                    let proj_label = if p.path.is_some() { p.name.as_str() } else { "Chats" };
+                    let proj_label = if p.path.is_some() { p.name.as_str() } else { "Conversations" };
                     let group_tag = show_group_tags.then(|| {
                         if is_work_project(p.path.as_deref()) {
                             "Work"
@@ -3803,6 +4139,7 @@ impl Workspace {
                 .child(self.render_sidebar_filter_pills(colors, filter_counts, cx))
                 .children(archived_bar)
                 .child(pinned_section)
+                .child(conversations_section)
                 .child(projects_header)
                 .child(projects_scroll_body)
         };

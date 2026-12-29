@@ -2337,7 +2337,8 @@ impl Workspace {
                 let badge_color = if is_staged { colors.amber } else { colors.quiet };
                 let approve_id = b.id.clone();
                 let dismiss_id = b.id.clone();
-                let mut text = b.rule_text.clone();
+                let full_text = b.rule_text.clone();
+                let mut text = full_text.clone();
                 if text.chars().count() > 72 {
                     text = format!("{}…", text.chars().take(71).collect::<String>());
                 }
@@ -2350,10 +2351,12 @@ impl Workspace {
                         .gap(px(4.))
                         .child(
                             row()
+                                .id(("ace-bullet-text", idx))
                                 .min_w_0()
                                 .flex_1()
                                 .items_center()
                                 .gap(px(5.))
+                                .tooltip(move |w, cx| Tooltip::new(full_text.clone()).build(w, cx))
                                 .child(
                                     div()
                                         .flex_shrink_0()

@@ -681,7 +681,10 @@ impl super::Workspace {
         };
         let roots = project.roots();
         if roots.is_empty() {
-            vec![crate::settings::Settings::scratch()]
+            vec![
+                self.conversation_scratch_existing(self.project, self.thread)
+                    .unwrap_or_else(crate::settings::Settings::scratch),
+            ]
         } else {
             roots
                 .into_iter()
@@ -779,7 +782,13 @@ impl super::Workspace {
             })
             .unwrap_or_else(|| self.current_project());
         let Some(root) = project.path.as_ref() else {
-            return crate::settings::Settings::scratch();
+            return project
+                .threads
+                .iter()
+                .find(|thread| Some(thread.id) == thread_id)
+                .and_then(|thread| thread.created_at)
+                .and_then(crate::settings::Settings::conversation_scratch_existing)
+                .unwrap_or_else(crate::settings::Settings::scratch);
         };
         project
             .threads

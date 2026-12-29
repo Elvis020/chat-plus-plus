@@ -4,7 +4,7 @@ use gpui_component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, M
 use std::sync::OnceLock;
 
 static PROTOTYPE_COMMAND: OnceLock<(String, String)> = OnceLock::new();
-static FLOW_COMMANDS: OnceLock<[(String, String); 7]> = OnceLock::new();
+static FLOW_COMMANDS: OnceLock<[(String, String); 8]> = OnceLock::new();
 
 fn command_prefix(text: &str, cursor: usize) -> Option<&str> {
     if super::composer_keys::is_shell_input(text) {
@@ -57,6 +57,10 @@ impl Workspace {
         let flows = FLOW_COMMANDS.get_or_init(|| {
             [
                 (
+                    "btw".into(),
+                    "Open a read-only split-chat side question (3-turn cap)".into(),
+                ),
+                (
                     "ft".into(),
                     "Stage, commit, branch from main, push, and raise a PR".into(),
                 ),
@@ -91,6 +95,7 @@ impl Workspace {
             .flat_map(|t| &t.commands)
             .filter(|(name, _)| {
                 name != crate::canvas::COMMAND
+                    && name != "btw"
                     && name != "ft"
                     && name != "feature-this"
                     && name != "purge"

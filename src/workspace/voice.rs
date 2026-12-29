@@ -115,7 +115,7 @@ impl Workspace {
     fn voice_project_vocab(&self) -> Vec<String> {
         let mut vocab = Vec::new();
         let proj_name = self.current_project().name.trim();
-        if !proj_name.is_empty() && proj_name != "Chats" {
+        if !proj_name.is_empty() && proj_name != "Chats" && proj_name != "Conversations" {
             vocab.push(proj_name.to_string());
         }
         if let Some(index) = &self.mention_index {
