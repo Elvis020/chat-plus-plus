@@ -19,7 +19,7 @@ pub const MAX_COMPANION_REPOS: usize = 3;
 const MAX_STATUS_CACHE_ENTRIES: usize = 128;
 const MAX_SIBLING_REPOS: usize = 24;
 const DELEGATE_EDIT_TIMEOUT: Duration = Duration::from_secs(180);
-const HEADLESS_INDEX_TIMEOUT: Duration = Duration::from_secs(180);
+const HEADLESS_INDEX_TIMEOUT: Duration = Duration::from_secs(300);
 const MODEL_SWITCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 const OVERVIEW_TOOL: &str = "companion_repo_overview";
@@ -1021,24 +1021,44 @@ async fn run_headless_turn(
                 crate::agent::Event::Closed(why) => {
                     return match why {
                         Some(failure) => Err(format_failure(failure)),
-                        None if prompt_sent => Ok(output),
+                        None if prompt_sent => Err(
+                            "Headless agent exited before completing the turn.".into(),
+                        ),
                         None => Err("Headless agent connection closed before prompt ran.".into()),
                     };
                 }
                 _ => {}
             }
         }
-        if prompt_sent {
-            Ok(output)
+        Err(if prompt_sent {
+            "Headless agent event stream ended before TurnEnded.".into()
         } else {
-            Err("Headless agent event stream closed unexpectedly.".into())
-        }
+            "Headless agent event stream closed before prompt ran.".into()
+        })
     };
 
     match select(pin!(run), pin!(event_loop)).await {
         Either::Left(((), remaining_events)) => remaining_events.await,
         Either::Right((result, _run_fut)) => result,
     }
+}
+
+fn docs_snapshot(dir: &Path) -> (usize, Option<std::time::SystemTime>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, None);
+    };
+    let mut count = 0usize;
+    let mut latest: Option<std::time::SystemTime> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            count += 1;
+            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                latest = Some(latest.map_or(mtime, |prev| prev.max(mtime)));
+            }
+        }
+    }
+    (count, latest)
 }
 
 fn build_headless_doc_index_prompt(
@@ -1052,12 +1072,17 @@ fn build_headless_doc_index_prompt(
     } else {
         crate::codebase_index::index_prompt(root, report)
     };
+    let target = target_docs_dir.display();
+    let headless_rule = format!(
+        "\n\nHEADLESS BACKGROUND MODE:\n\
+         You are running non-interactively in the background. Do NOT ask clarifying questions or wait for approval. \
+         Directly create/update the relevant `.md` files in `{target}` now, then finish with a 1-line summary."
+    );
     let local_docs_dir = root.join(".codebase-indexer").join("docs");
     if target_docs_dir == local_docs_dir {
-        return base_prompt;
+        return format!("{base_prompt}{headless_rule}");
     }
 
-    let target = target_docs_dir.display();
     let local = local_docs_dir.display();
     if update_only {
         format!(
@@ -1065,7 +1090,7 @@ fn build_headless_doc_index_prompt(
              OUTPUT PATH OVERRIDE:\n\
              Read and update the existing index docs in `{target}` instead of `{local}` so the repository working tree stays clean.\n\
              Follow the update guidelines above and only update docs impacted by recent changes.\n\
-             Create `{target}` if it does not exist yet."
+             Create `{target}` if it does not exist yet.{headless_rule}"
         )
     } else if matches!(
         report.verdict,
@@ -1078,7 +1103,7 @@ fn build_headless_doc_index_prompt(
              Write the gap index docs (`patterns.md`, `decisions.md`, `changelog.md`) \
              into `{target}` instead of `{local}` so the repository working tree stays clean.\n\
              Skip `architecture.md` and `implementation.md` (already covered by CLAUDE.md).\n\
-             Create `{target}` if it does not exist yet."
+             Create `{target}` if it does not exist yet.{headless_rule}"
         )
     } else {
         format!(
@@ -1086,7 +1111,7 @@ fn build_headless_doc_index_prompt(
              OUTPUT PATH OVERRIDE:\n\
              Write all index docs (`architecture.md`, `implementation.md`, `patterns.md`, `decisions.md`, `changelog.md`) \
              into `{target}` instead of `{local}` so the repository working tree stays clean.\n\
-             Create `{target}` if it does not exist yet."
+             Create `{target}` if it does not exist yet.{headless_rule}"
         )
     }
 }
@@ -1108,32 +1133,55 @@ async fn run_headless_doc_index_inner(
     set_indexing_docs(&root, true);
     let guard = IndexingGuard(root.clone());
 
+    // Always sync the native Rust SQLite symbol index first so symbol/FTS lookups
+    // are immediately up to date even before the headless LLM writes Markdown docs.
+    let _ = crate::codebase_index::sync_index_db(&root);
+    let before_docs = docs_snapshot(&target_docs_dir);
+
     let report = crate::codebase_index::evaluate_project(&root);
     let prompt = build_headless_doc_index_prompt(&root, &report, &target_docs_dir, update_only);
 
-    let options = crate::agent::LaunchOptions {
-        codebase_indexer: false,
-        ztk_compression: true,
-        ..Default::default()
+    let run_attempt = |prefer_fast: bool| {
+        let spec = spec.clone();
+        let root = root.clone();
+        let prompt = prompt.clone();
+        async move {
+            let options = crate::agent::LaunchOptions {
+                codebase_indexer: false,
+                ztk_compression: true,
+                ..Default::default()
+            };
+            let turn = pin!(run_headless_turn(
+                spec,
+                root.clone(),
+                Vec::new(),
+                options,
+                prompt,
+                prefer_fast,
+            ));
+            let timer = pin!(sleep_future(HEADLESS_INDEX_TIMEOUT));
+            match select(turn, timer).await {
+                Either::Left((res, _)) => res,
+                Either::Right(((), _)) => Err(format!(
+                    "Timed out after {}s.",
+                    HEADLESS_INDEX_TIMEOUT.as_secs()
+                )),
+            }
+        }
     };
 
-    let turn = pin!(run_headless_turn(
-        spec,
-        root.clone(),
-        Vec::new(),
-        options,
-        prompt,
-        true,
-    ));
-    let timer = pin!(sleep_future(HEADLESS_INDEX_TIMEOUT));
-    let result = match select(turn, timer).await {
-        Either::Left((res, _)) => res,
-        Either::Right(((), _)) => Err(format!(
-            "Headless doc indexing in {} timed out after {}s.",
-            root.display(),
-            HEADLESS_INDEX_TIMEOUT.as_secs()
-        )),
-    };
+    // First try the fast model; if it fails or exits without writing any `.md` doc,
+    // retry once on the default model without switching models.
+    let mut result = run_attempt(true).await;
+    let after_first = docs_snapshot(&target_docs_dir);
+    let wrote_docs = after_first.0 > 0 && after_first != before_docs;
+    if result.is_err() || !wrote_docs {
+        result = run_attempt(false).await;
+    }
+
+    let after_final = docs_snapshot(&target_docs_dir);
+    let final_wrote_docs = after_final.0 > 0 && after_final != before_docs;
+    let _ = crate::codebase_index::sync_index_db(&root);
     drop(guard);
 
     invalidate_companion(&root);
@@ -1148,6 +1196,12 @@ async fn run_headless_doc_index_inner(
 
     match result {
         Ok(text) => {
+            if !final_wrote_docs {
+                return Err(format!(
+                    "Background indexer finished without updating any `.md` files in {}.",
+                    target_docs_dir.display()
+                ));
+            }
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 Ok(format!(

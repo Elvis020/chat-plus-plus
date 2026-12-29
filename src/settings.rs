@@ -98,12 +98,17 @@ pub enum ThemePreset {
     Obsidian,
     NightOwl,
     Tide,
+    VoidEclipse,
+    VelvetSunset,
+    Bioluminescent,
+    SolarFlare,
+    Ultraviolet,
 }
 
 impl gpui::Global for ThemePreset {}
 
 impl ThemePreset {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 31] = [
         Self::DraculaSoft,
         Self::OpenCode,
         Self::Ink,
@@ -130,6 +135,11 @@ impl ThemePreset {
         Self::Obsidian,
         Self::NightOwl,
         Self::Tide,
+        Self::VoidEclipse,
+        Self::VelvetSunset,
+        Self::Bioluminescent,
+        Self::SolarFlare,
+        Self::Ultraviolet,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -160,6 +170,11 @@ impl ThemePreset {
             Self::Obsidian => "Obsidian",
             Self::NightOwl => "Night Owl",
             Self::Tide => "Tide",
+            Self::VoidEclipse => "Void Eclipse",
+            Self::VelvetSunset => "Velvet Sunset",
+            Self::Bioluminescent => "Bioluminescent",
+            Self::SolarFlare => "Solar Flare",
+            Self::Ultraviolet => "Ultraviolet",
         }
     }
 
@@ -191,6 +206,11 @@ impl ThemePreset {
             Self::Obsidian => "OLED black",
             Self::NightOwl => "Ocean navy",
             Self::Tide => "Deep sea gradient",
+            Self::VoidEclipse => "Abyss blue gradient",
+            Self::VelvetSunset => "Plum & rose gradient",
+            Self::Bioluminescent => "Teal & cobalt gradient",
+            Self::SolarFlare => "Copper dusk gradient",
+            Self::Ultraviolet => "Indigo & orchid gradient",
         }
     }
 }
@@ -218,10 +238,13 @@ pub enum LightThemePreset {
     AyuLight,
     Alabaster,
     Sakura,
+    Horizon,
+    Rosewater,
+    Glacier,
 }
 
 impl LightThemePreset {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::CrispLight,
         Self::Paper,
         Self::CatppuccinLatte,
@@ -239,6 +262,9 @@ impl LightThemePreset {
         Self::AyuLight,
         Self::Alabaster,
         Self::Sakura,
+        Self::Horizon,
+        Self::Rosewater,
+        Self::Glacier,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -260,6 +286,9 @@ impl LightThemePreset {
             Self::AyuLight => "Ayu Light",
             Self::Alabaster => "Alabaster",
             Self::Sakura => "Sakura",
+            Self::Horizon => "Horizon",
+            Self::Rosewater => "Rosewater",
+            Self::Glacier => "Glacier",
         }
     }
 
@@ -282,6 +311,9 @@ impl LightThemePreset {
             Self::AyuLight => "Crisp ivory",
             Self::Alabaster => "Editorial minimal",
             Self::Sakura => "Blossom gradient",
+            Self::Horizon => "Sky & pearl gradient",
+            Self::Rosewater => "Blush & lavender gradient",
+            Self::Glacier => "Mint & arctic gradient",
         }
     }
 }
@@ -715,9 +747,11 @@ pub struct Settings {
     /// Interface and code fonts by family name; unset means the default.
     pub ui_font: Option<String>,
     pub mono_font: Option<String>,
-    /// Base sizes for interface copy and monospace content; unset means the default.
+    /// Base sizes for interface copy, monospace content, and the chat composer; unset means default.
     pub ui_font_size: Option<f32>,
     pub mono_font_size: Option<f32>,
+    #[serde(default)]
+    pub composer_font_size: Option<f32>,
     /// Whether Chat follows macOS appearance or pins light or dark mode.
     #[serde(default)]
     pub appearance_mode: AppearanceMode,
@@ -908,6 +942,7 @@ impl Default for Settings {
             mono_font: None,
             ui_font_size: None,
             mono_font_size: None,
+            composer_font_size: None,
             appearance_mode: AppearanceMode::default(),
             theme_preset: ThemePreset::default(),
             light_theme_preset: LightThemePreset::default(),
@@ -1234,6 +1269,7 @@ impl Settings {
         settings.agent = settings.agent.min(settings.agents.len() - 1);
         settings.ui_font_size = settings.ui_font_size.filter(|size| size.is_finite() && (11.0..=16.0).contains(size));
         settings.mono_font_size = settings.mono_font_size.filter(|size| size.is_finite() && (10.0..=16.0).contains(size));
+        settings.composer_font_size = settings.composer_font_size.filter(|size| size.is_finite() && (12.0..=22.0).contains(size));
         settings.tab_width = settings.tab_width.filter(|width| (1..=8).contains(width));
         settings.commit_box_height = settings.commit_box_height.filter(|h| h.is_finite() && *h >= COMMIT_BOX_MIN);
         settings.auto_handoff_tokens = settings
@@ -1252,6 +1288,26 @@ impl Settings {
         let dir = dir().unwrap_or_else(std::env::temp_dir).join("scratch");
         let _ = std::fs::create_dir_all(&dir);
         dir
+    }
+
+    /// Isolated scratch folder for a single pathless conversation so any files
+    /// or blueprints created in it can later be moved cleanly into a project.
+    pub fn conversation_scratch_path(created_at: i64) -> PathBuf {
+        let base = dir().unwrap_or_else(std::env::temp_dir).join("scratch").join("conversations");
+        base.join(format!("conv-{created_at}"))
+    }
+
+    /// Ensure and return the isolated scratch folder for a pathless conversation.
+    pub fn conversation_scratch(created_at: i64) -> PathBuf {
+        let dir = Self::conversation_scratch_path(created_at);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Existing isolated scratch folder for a pathless conversation, without creating it.
+    pub fn conversation_scratch_existing(created_at: i64) -> Option<PathBuf> {
+        let dir = Self::conversation_scratch_path(created_at);
+        dir.is_dir().then_some(dir)
     }
 }
 
@@ -1721,7 +1777,7 @@ mod tests {
         assert!(!enabled.is_opencode_theme(false));
         assert_eq!(ThemePreset::OpenCode.label(), "OpenCode");
         assert_eq!(ThemePreset::OpenCode.subtitle(), "Warm near-black");
-        assert_eq!(ThemePreset::ALL.len(), 26);
+        assert_eq!(ThemePreset::ALL.len(), 31);
     }
 
     #[test]

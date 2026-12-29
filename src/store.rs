@@ -1461,17 +1461,23 @@ struct BlockWrite {
 pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
     let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
     let tx = conn.transaction()?;
+    // Threads moved across projects stay alive in another ProjectPlan; never
+    // delete them while pruning their previous project.
+    let global_keep: std::collections::HashSet<i64> = plan
+        .projects
+        .iter()
+        .flat_map(|p| p.threads.iter().map(|t| t.id))
+        .collect();
     for project in &plan.projects {
         tx.execute("INSERT INTO projects (path) VALUES (?1) ON CONFLICT(path) DO NOTHING", [&project.key])?;
         let project_id: i64 = tx.query_row("SELECT id FROM projects WHERE path = ?1", [&project.key], |r| r.get(0))?;
-        // Gone from the list: forget them.
-        let keep: std::collections::HashSet<i64> = project.threads.iter().map(|t| t.id).collect();
+        // Gone from all projects: forget them.
         let stored: Vec<i64> = {
             let mut query = tx.prepare_cached("SELECT id FROM threads WHERE project = ?1")?;
             let rows = query.query_map([project_id], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        for id in stored.into_iter().filter(|id| !keep.contains(id)) {
+        for id in stored.into_iter().filter(|id| !global_keep.contains(id)) {
             tx.execute("DELETE FROM block_text WHERE rowid BETWEEN ?1 AND ?2", [text_row(id, 0), text_row(id + 1, 0) - 1])?;
             tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
         }
@@ -1483,6 +1489,10 @@ pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
             if t.meta_changed {
                 write_thread_meta(&tx, project_id, t, plan.saved_at)?;
                 write_thread_extras(&tx, t)?;
+                tx.prepare_cached("UPDATE turns SET project = ?1 WHERE thread = ?2 AND project != ?1")?
+                    .execute(params![&project.key, t.id])?;
+                tx.prepare_cached("UPDATE context_audits SET project = ?1 WHERE thread = ?2 AND project != ?1")?
+                    .execute(params![&project.key, t.id])?;
             } else if t.is_busy && blocks_changed {
                 tx.prepare_cached("UPDATE threads SET saved_at = ?1 WHERE id = ?2")?
                     .execute(params![plan.saved_at, t.id])?;
@@ -2257,7 +2267,7 @@ mod tests {
         let mut conn = connect(&dir.join("chat.db")).unwrap();
         migrations::run(&mut conn, &before, |_, _| Ok(())).unwrap();
         let tool = |id: &str, kind, diffs| {
-            Block::Tool(ToolCall { id: id.into(), title: String::new(), kind, status: Status::Done, diffs, output: String::new(), locations: Vec::new() })
+            Block::Tool(ToolCall { id: id.into(), title: String::new(), kind, status: Status::Done, diffs, output: String::new(), locations: Vec::new(), subagent: None })
         };
         let answers = vec![Answer { id: "y".into(), name: "Allow".into(), allow: true }, Answer { id: "n".into(), name: "Reject".into(), allow: false }];
         let blocks = vec![
@@ -2817,6 +2827,61 @@ mod tests {
         assert_eq!(bullets.len(), 1);
         assert_eq!(bullets[0].state, crate::ace_memory::BulletState::Deprecated);
         assert_eq!(bullets[0].valid_until, Some(2_000));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn moves_thread_across_projects_without_losing_blocks_or_fts() {
+        let dir = temp("move-thread");
+        let target_folder = dir.join("my-new-app");
+        std::fs::create_dir_all(&target_folder).unwrap();
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+
+        let mut conv = Project::chats();
+        let mut thread = Thread::new(1, 0);
+        thread.title = "Blueprint idea".into();
+        thread.blocks.push(Block::User(Message::now("Draft an architecture blueprint for my-new-app")));
+        thread.apply(Event::Text("Here is the complete blueprint specification.".into()));
+        conv.threads.push(thread);
+
+        let target = Project::open(crate::settings::ProjectEntry {
+            path: target_folder.clone(),
+            name: None,
+            folders: Vec::new(),
+            emoji: None,
+            icon: None,
+        });
+        let mut projects = [conv, target];
+        save(&mut store, &mut projects, &agents);
+
+        // Move the persisted thread from pathless Conversations (index 0) to target folder (index 1).
+        let moved = projects[0].threads.remove(0);
+        projects[1].threads.insert(0, moved);
+        save(&mut store, &mut projects, &agents);
+
+        let reopened = Store::open_in(&dir).unwrap();
+        let mut next = 0;
+        let conv_threads = reopened.load(&projects[0], &agents, 0, &mut next);
+        assert!(conv_threads.is_empty(), "moved thread should no longer appear in Conversations");
+
+        let mut target_threads = reopened.load(&projects[1], &agents, 0, &mut next);
+        assert_eq!(target_threads.len(), 1);
+        assert_eq!(target_threads[0].title.as_ref(), "Blueprint idea");
+        reopened.load_blocks(&mut target_threads[0]);
+        assert_eq!(target_threads[0].blocks.len(), 2, "all blocks must survive cross-project move");
+
+        let target_key = search_key(&projects[1]);
+        assert_eq!(
+            search(reopened.path(), &target_key, "blueprint specification").unwrap().len(),
+            1,
+            "FTS5 search should find moved thread under destination project"
+        );
+        assert!(
+            search(reopened.path(), "", "blueprint specification").unwrap().is_empty(),
+            "FTS5 search under Conversations should no longer return the moved thread"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
