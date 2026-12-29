@@ -502,7 +502,7 @@ impl Workspace {
         if tool.diffs.is_empty()
             && let Some((badge, target)) = subagent_delegation(tool)
         {
-            return self.delegation_card(colors, thread, index, tool, badge, target, cx);
+            return self.delegation_card(colors, thread, index, tool, badge, target, &[], cx);
         }
         let verb = match tool.kind {
             Kind::Think => "Think",
@@ -949,10 +949,32 @@ impl Workspace {
             24
         };
 
+        let mut subagent_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for block in slice {
+            if let Block::Tool(t) = block
+                && t.diffs.is_empty()
+                && subagent_delegation(t).is_some()
+            {
+                subagent_ids.insert(t.id.as_str());
+            }
+        }
+        let mut children_by_parent: std::collections::HashMap<&str, Vec<&ToolCall>> =
+            std::collections::HashMap::new();
         let mut indices: Vec<usize> = Vec::new();
         for (offset, block) in slice.iter().enumerate() {
             match block {
-                Block::Tool(_) => indices.push(start + offset),
+                Block::Tool(t) => {
+                    if let Some(parent_id) = t
+                        .subagent
+                        .as_ref()
+                        .and_then(|m| m.parent_id.as_deref())
+                        .filter(|pid| subagent_ids.contains(*pid))
+                    {
+                        children_by_parent.entry(parent_id).or_default().push(t);
+                    } else {
+                        indices.push(start + offset);
+                    }
+                }
                 Block::Thought(text) if !text.trim().is_empty() => indices.push(start + offset),
                 _ => {}
             }
@@ -1062,7 +1084,19 @@ impl Workspace {
                     }
                 }
                 Block::Tool(tool) => {
-                    let step = self.tool_timeline_step(window, colors, thread_id, index, tool, cx);
+                    let step = if tool.diffs.is_empty()
+                        && let Some((badge, target)) = subagent_delegation(tool)
+                    {
+                        let children = children_by_parent
+                            .get(tool.id.as_str())
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        self.delegation_card(
+                            colors, thread_id, index, tool, badge, target, children, cx,
+                        )
+                    } else {
+                        self.tool_timeline_step(window, colors, thread_id, index, tool, cx)
+                    };
                     feed = feed.child(if live_motion {
                         crate::motion::entrance(
                             SharedString::from(format!("tl-tool-enter-{thread_id}-{index}")),
@@ -1127,6 +1161,13 @@ impl Workspace {
     ) -> Div {
         let thread_id = thread.id;
         let slice = &thread.blocks[start..end];
+        let has_live_subagent = slice.iter().any(|b| {
+            matches!(
+                b,
+                Block::Tool(t) if t.subagent.as_ref().is_some_and(|m| m.live)
+            )
+        });
+        let expanded = expanded || has_live_subagent;
         let elapsed_ms =
             turn_duration_for_run(&thread.blocks, end, live, thread.active_turn_worked_ms());
         let edits = run_edits(slice);
@@ -1182,10 +1223,10 @@ impl Workspace {
             .rounded(px(colors.corner(5.)))
             .text_size(px(crate::theme::scaled_ui(12.5)))
             .text_color(rgb(if live || expanded { colors.muted } else { colors.quiet }))
-            .when(live, |s| {
+            .when(live || has_live_subagent, |s| {
                 s.child(pulsating_dot(
                     ("activity-live-dot", thread_id),
-                    colors.amber,
+                    if live { colors.amber } else { colors.blue },
                 ))
             })
             .child(div().min_w_0().truncate().child(header_label))
@@ -1414,7 +1455,7 @@ impl Workspace {
             return self.tool_block(window, colors, thread, index, tool, cx);
         }
         if let Some((badge, target)) = subagent_delegation(tool) {
-            return self.delegation_card(colors, thread, index, tool, badge, target, cx);
+            return self.delegation_card(colors, thread, index, tool, badge, target, &[], cx);
         }
         let (output, pictures) = output_images(&tool.output);
         let output = output.trim_end();
@@ -1669,9 +1710,9 @@ impl Workspace {
         ))
     }
 
-    /// Compact inline card for delegated subagent or companion worker calls.
-    /// Collapsed by default to a single status row; expands on click to show
-    /// the task brief and returned summary without flooding the transcript.
+    /// Live expandable card for delegated subagent or companion worker calls.
+    /// Auto-expands while running to show role, brief, live focus, nested tool
+    /// calls/edits, and streamed output; collapses cleanly once finished.
     fn delegation_card(
         &self,
         colors: Palette,
@@ -1680,29 +1721,54 @@ impl Workspace {
         tool: &ToolCall,
         badge: &'static str,
         target: String,
+        children: &[&ToolCall],
         cx: &mut Context<Self>,
     ) -> Div {
         let key = (thread, index);
-        let open = self.open_tools.contains(&key);
+        let meta = tool.subagent.as_ref();
+        let is_live = tool.status == Status::Running || meta.is_some_and(|m| m.live);
+        let open = if is_live {
+            !self.collapsed_live_tools.contains(&key)
+        } else {
+            self.open_tools.contains(&key)
+        };
         let (output, pictures) = output_images(&tool.output);
         let output = output.trim();
-        let est_tokens = if output.is_empty() {
+        let hide_spawn_ack = is_live && output.contains("conversationId");
+        let est_tokens = if output.is_empty() || hide_spawn_ack {
             0
         } else {
             crate::model::est_tokens_bytes(output.len() as u64)
         };
-        let status_text = match tool.status {
+        let effective_status = if is_live {
+            Status::Running
+        } else {
+            tool.status
+        };
+        let status_text = match effective_status {
             Status::Running => "running",
             Status::Pending => "pending",
             Status::Failed => "failed",
             Status::Done => "done",
         };
-        let accent = match tool.status {
+        let accent = match effective_status {
             Status::Running => colors.blue,
             Status::Failed => colors.red,
             Status::Pending => colors.amber,
             Status::Done => colors.muted,
         };
+        let tailed_steps = meta.map(|m| m.steps.as_slice()).unwrap_or(&[]);
+        let total_steps = children.len() + tailed_steps.len();
+        let elapsed_label = meta.and_then(|m| Some((m.started_at?, m.finished_at))).and_then(|(start_ms, finished_at)| {
+            let end_ms = if is_live {
+                crate::model::now_ms()
+            } else {
+                finished_at.unwrap_or_else(crate::model::now_ms)
+            };
+            let ms = end_ms.saturating_sub(start_ms) as u64;
+            (ms >= 1000).then(|| duration(ms))
+        });
+
         let group = SharedString::from(format!("delegation-{thread}-{index}"));
         let header = row()
             .id(("delegation", index))
@@ -1714,7 +1780,11 @@ impl Workspace {
             .cursor_pointer()
             .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45)))
             .when(open, |s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.35)))
-            .child(Self::tool_status_glyph(colors, tool.status))
+            .child(if is_live {
+                pulsating_dot(("subagent-live-dot", index), colors.blue).into_any_element()
+            } else {
+                Self::tool_status_glyph(colors, effective_status)
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -1737,13 +1807,36 @@ impl Workspace {
                     .truncate()
                     .text_size(px(crate::theme::scaled_ui(12.)))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if tool.status == Status::Failed {
+                    .text_color(rgb(if effective_status == Status::Failed {
                         colors.red
                     } else {
                         colors.text
                     }))
                     .child(target),
             )
+            .when(total_steps > 0, |s| {
+                s.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(mono())
+                        .text_size(px(crate::theme::scaled_mono(10.5)))
+                        .text_color(rgb(colors.quiet))
+                        .child(format!(
+                            "{total_steps} step{}",
+                            if total_steps == 1 { "" } else { "s" }
+                        )),
+                )
+            })
+            .when_some(elapsed_label, |s, elapsed| {
+                s.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(mono())
+                        .text_size(px(crate::theme::scaled_mono(10.5)))
+                        .text_color(rgb(colors.quiet))
+                        .child(elapsed),
+                )
+            })
             .when(est_tokens > 0, |s| {
                 let label = if est_tokens >= 1000 {
                     format!("{:.1}k tok", est_tokens as f64 / 1000.0)
@@ -1777,7 +1870,11 @@ impl Workspace {
                 .text_color(rgb(colors.quiet)),
             )
             .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
-                if !s.open_tools.remove(&key) {
+                if is_live {
+                    if !s.collapsed_live_tools.remove(&key) {
+                        s.collapsed_live_tools.insert(key);
+                    }
+                } else if !s.open_tools.remove(&key) {
                     s.open_tools.insert(key);
                     if !e.is_keyboard() {
                         let motion_id = s.next_motion_action();
@@ -1790,14 +1887,14 @@ impl Workspace {
             }));
 
         let mut shell = col()
-            .my(px(2.))
-            .rounded(px(colors.corner(6.)))
+            .my(px(3.))
+            .rounded(px(colors.corner(7.)))
             .border_1()
-            .border_color(rgb(if tool.status == Status::Running {
-                colors.blue
+            .border_color(if is_live {
+                Hsla::from(rgb(colors.blue)).opacity(0.65)
             } else {
-                colors.row_border
-            }))
+                rgb(colors.row_border).into()
+            })
             .bg(rgb(colors.panel))
             .overflow_hidden()
             .child(header);
@@ -1806,10 +1903,14 @@ impl Workspace {
             return shell;
         }
 
-        let mut body_lines = output
-            .lines()
-            .map(super::syntax::expand_tabs)
-            .collect::<Vec<_>>();
+        let mut body_lines = if hide_spawn_ack {
+            Vec::new()
+        } else {
+            output
+                .lines()
+                .map(super::syntax::expand_tabs)
+                .collect::<Vec<_>>()
+        };
         let hidden = body_lines.len().saturating_sub(TOOL_OUTPUT_LINES);
         body_lines.drain(..hidden);
         let motion_id = self.tool_detail_motion.get(&key).copied();
@@ -1820,12 +1921,99 @@ impl Workspace {
                 crate::motion::Surface::Instant
             };
 
+        let brief_text = meta
+            .and_then(|m| m.prompt.as_deref())
+            .map(|p| {
+                let compact = p.lines().take(4).collect::<Vec<_>>().join(" ");
+                if compact.chars().count() > 260 {
+                    compact.chars().take(259).collect::<String>() + "…"
+                } else {
+                    compact
+                }
+            })
+            .unwrap_or_else(|| tool.title.clone());
+
+        let live_focus = is_live
+            .then(|| meta.and_then(|m| m.focus.as_deref()))
+            .flatten();
+
+        // Build unified nested step rows (from ACP child ToolCalls + tailed Antigravity steps).
+        let mut step_rows: Vec<(Status, &'static str, String, Option<(usize, usize)>)> = Vec::new();
+        for child in children {
+            let verb = match child.kind {
+                Kind::Read => "Read",
+                Kind::Edit => "Edit",
+                Kind::Search => "Search",
+                Kind::Execute => "Run",
+                Kind::Delete => "Delete",
+                Kind::Move => "Move",
+                Kind::Fetch => "Fetch",
+                Kind::Think => "Think",
+                Kind::Other => "Tool",
+            };
+            if !child.diffs.is_empty() {
+                for diff in &child.diffs {
+                    let (a, d) =
+                        crate::model::count(diff.old.as_deref().unwrap_or(""), &diff.new);
+                    let name = crate::model::folder_name(&diff.path);
+                    step_rows.push((
+                        child.status,
+                        if diff.old.is_some() { "Edit" } else { "Create" },
+                        name,
+                        Some((a, d)),
+                    ));
+                }
+            } else {
+                let label = if child.title.trim().is_empty() {
+                    verb.to_string()
+                } else {
+                    self.compact_title(&child.title, 76)
+                };
+                step_rows.push((child.status, verb, label, None));
+            }
+        }
+        for step in tailed_steps {
+            let verb = match step.kind {
+                Kind::Read => "Read",
+                Kind::Edit => "Edit",
+                Kind::Search => "Search",
+                Kind::Execute => "Run",
+                Kind::Delete => "Delete",
+                Kind::Move => "Move",
+                Kind::Fetch => "Fetch",
+                Kind::Think => "Think",
+                Kind::Other => "Step",
+            };
+            step_rows.push((step.status, verb, step.label.clone(), None));
+        }
+
+        const MAX_SUBAGENT_STEPS: usize = 8;
+        let hidden_steps = step_rows.len().saturating_sub(MAX_SUBAGENT_STEPS);
+        if hidden_steps > 0 {
+            step_rows.drain(..hidden_steps);
+        }
+
         let detail = col()
             .border_t_1()
             .border_color(rgb(colors.row_border))
             .px_3()
             .py_2()
-            .gap(px(6.))
+            .gap(px(8.))
+            .when_some(live_focus, |s, focus| {
+                s.child(
+                    row()
+                        .gap(px(6.))
+                        .items_center()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(colors.corner(5.)))
+                        .bg(Hsla::from(rgb(colors.blue_tint)).opacity(0.4))
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_color(rgb(colors.blue))
+                        .child(icon(Glyph::Sparkle).size(px(11.)))
+                        .child(div().min_w_0().truncate().child(focus.to_string())),
+                )
+            })
             .child(
                 col()
                     .gap(px(2.))
@@ -1842,9 +2030,76 @@ impl Workspace {
                             .text_size(px(crate::theme::scaled_ui(12.)))
                             .line_height(relative(1.45))
                             .text_color(rgb(colors.text))
-                            .child(tool.title.clone()),
+                            .child(brief_text),
                     ),
             )
+            .when(!step_rows.is_empty(), |s| {
+                let mut steps_col = col()
+                    .gap(px(3.))
+                    .pl(px(8.))
+                    .border_l_1()
+                    .border_color(Hsla::from(rgb(colors.border)).opacity(0.65));
+                if hidden_steps > 0 {
+                    steps_col = steps_col.child(
+                        div()
+                            .font_family(mono())
+                            .text_size(px(crate::theme::scaled_mono(10.)))
+                            .text_color(rgb(colors.quiet))
+                            .child(format!(
+                                "+{hidden_steps} earlier step{}",
+                                if hidden_steps == 1 { "" } else { "s" }
+                            )),
+                    );
+                }
+                for (st, verb, label, diff_stat) in step_rows {
+                    steps_col = steps_col.child(
+                        row()
+                            .gap(px(6.))
+                            .items_center()
+                            .h(px(20.))
+                            .child(Self::tool_status_glyph(colors, st))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono())
+                                    .text_size(px(crate::theme::scaled_mono(10.5)))
+                                    .text_color(rgb(colors.quiet))
+                                    .child(verb),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                                    .text_color(rgb(if st == Status::Failed {
+                                        colors.red
+                                    } else {
+                                        colors.text
+                                    }))
+                                    .child(label),
+                            )
+                            .when_some(diff_stat, |r, (a, d)| {
+                                r.when(a > 0 || d > 0, |r| {
+                                    r.child(stat(colors, a as u32, d as u32))
+                                })
+                            }),
+                    );
+                }
+                s.child(
+                    col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .font_family(mono())
+                                .text_size(px(crate::theme::scaled_mono(9.5)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.quiet))
+                                .child("ACTIVITY"),
+                        )
+                        .child(steps_col),
+                )
+            })
             .when(!body_lines.is_empty(), |s| {
                 s.child(
                     col()
@@ -1871,18 +2126,21 @@ impl Workspace {
                         ),
                 )
             })
-            .when(body_lines.is_empty() && pictures.is_empty(), |s| {
-                s.child(
-                    div()
-                        .text_size(px(crate::theme::scaled_ui(11.5)))
-                        .text_color(rgb(colors.quiet))
-                        .child(match tool.status {
-                            Status::Running => "Waiting for worker summary…",
-                            Status::Pending => "Queued to run…",
-                            _ => "No summary returned.",
-                        }),
-                )
-            });
+            .when(
+                body_lines.is_empty() && pictures.is_empty() && total_steps == 0 && live_focus.is_none(),
+                |s| {
+                    s.child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(11.5)))
+                            .text_color(rgb(colors.quiet))
+                            .child(match effective_status {
+                                Status::Running => "Sub-agent is working…",
+                                Status::Pending => "Queued to run…",
+                                _ => "No summary returned.",
+                            }),
+                    )
+                },
+            );
 
         shell = shell.child(crate::motion::entrance(
             SharedString::from(format!(
@@ -1934,9 +2192,6 @@ impl Workspace {
 /// Returns `(badge_label, concise_target)`.
 fn subagent_delegation(tool: &ToolCall) -> Option<(&'static str, String)> {
     let raw = tool.title.trim();
-    if raw.is_empty() {
-        return None;
-    }
     let lower = raw.to_ascii_lowercase();
 
     let (badge, prefix_end) = if let Some(pos) = lower.find("delegate_companion_edit") {
@@ -1947,6 +2202,10 @@ fn subagent_delegation(tool: &ToolCall) -> Option<(&'static str, String)> {
         ("Subagent", pos + "spawn_subagent".len())
     } else if let Some(pos) = lower.find("call_subagent") {
         ("Subagent", pos + "call_subagent".len())
+    } else if let Some(pos) = lower.find("spawn_agent") {
+        ("Subagent", pos + "spawn_agent".len())
+    } else if let Some(pos) = lower.find("wait_agent") {
+        ("Subagent", pos + "wait_agent".len())
     } else if lower.starts_with("subagent:")
         || lower.starts_with("subagent ")
         || lower.starts_with("sub-agent:")
@@ -1954,13 +2213,35 @@ fn subagent_delegation(tool: &ToolCall) -> Option<(&'static str, String)> {
     {
         let sep = raw.find([':', ' ']).unwrap_or(raw.len());
         ("Subagent", sep + 1)
+    } else if lower.starts_with("agent(") || lower.starts_with("agent:") {
+        ("Subagent", 6)
     } else if lower.starts_with("task(") || lower.starts_with("task:") {
         ("Subagent", 5)
+    } else if tool.subagent.as_ref().is_some_and(|m| {
+        m.role.is_some() || m.agent_id.is_some() || !m.steps.is_empty()
+    }) {
+        ("Subagent", 0)
     } else {
         return None;
     };
 
-    let rest = raw[prefix_end..]
+    if let Some(role) = tool
+        .subagent
+        .as_ref()
+        .and_then(|m| m.role.as_deref())
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        let mut s = role.lines().next().unwrap_or(role).trim().to_string();
+        if s.chars().count() > 72 {
+            s = s.chars().take(71).collect::<String>() + "…";
+        }
+        return Some((badge, s));
+    }
+
+    let rest = raw
+        .get(prefix_end..)
+        .unwrap_or("")
         .trim_start_matches([':', '-', ' ', '(', '·'])
         .trim_end_matches(')')
         .trim();
@@ -1996,6 +2277,7 @@ mod delegation_tests {
             diffs: vec![],
             output: String::new(),
             locations: vec![],
+            subagent: None,
         }
     }
 
@@ -2012,6 +2294,23 @@ mod delegation_tests {
         assert_eq!(
             subagent_delegation(&tool("Task: audit sidebar scroll behavior")),
             Some(("Subagent", "audit sidebar scroll behavior".to_string()))
+        );
+        assert_eq!(
+            subagent_delegation(&tool("Agent: build Phase 2 migrations")),
+            Some(("Subagent", "build Phase 2 migrations".to_string()))
+        );
+        assert_eq!(
+            subagent_delegation(&tool("spawn_agent(Phase 2 Worker)")),
+            Some(("Subagent", "Phase 2 Worker".to_string()))
+        );
+        let mut with_role = tool("invoke_subagent");
+        with_role.subagent = Some(crate::model::SubagentMeta {
+            role: Some("D1 Migration Builder".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            subagent_delegation(&with_role),
+            Some(("Subagent", "D1 Migration Builder".to_string()))
         );
         assert_eq!(subagent_delegation(&tool("read src/main.rs")), None);
         assert_eq!(subagent_delegation(&tool("cargo test --lib")), None);

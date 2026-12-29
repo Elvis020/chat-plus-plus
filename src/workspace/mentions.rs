@@ -227,6 +227,7 @@ pub(super) enum Kind {
     Dir,
     Symbol(&'static str),
     Skill,
+    Agent,
 }
 
 /// Cached list of skills in `~/.codex/skills/` so typing `$` never blocks on disk I/O.
@@ -284,6 +285,112 @@ fn codex_skills() -> Vec<Candidate> {
     items.sort_by(|a, b| a.search.cmp(&b.search));
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((Instant::now(), items.clone()));
+    }
+    items
+}
+
+/// Discover custom agent/role markdown files from project, plugin, and global agent folders.
+fn discover_agents_in(project_root: Option<&Path>, home: Option<&Path>) -> Vec<Candidate> {
+    let mut dirs = Vec::new();
+    if let Some(root) = project_root {
+        dirs.push(root.join(".agents/agents"));
+        dirs.push(root.join(".claude/agents"));
+        if let Ok(entries) = std::fs::read_dir(root.join(".agents/plugins")) {
+            let mut plugin_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("agents"))
+                .filter(|p| p.is_dir())
+                .collect();
+            plugin_dirs.sort();
+            dirs.extend(plugin_dirs);
+        }
+    }
+    if let Some(h) = home {
+        if let Ok(entries) = std::fs::read_dir(h.join(".gemini/config/plugins")) {
+            let mut plugin_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("agents"))
+                .filter(|p| p.is_dir())
+                .collect();
+            plugin_dirs.sort();
+            dirs.extend(plugin_dirs);
+        }
+        dirs.push(h.join(".gemini/config/agents"));
+        dirs.push(h.join(".claude/agents"));
+        dirs.push(h.join(".agents/agents"));
+    }
+
+    let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut items = Vec::new();
+
+    for base in dirs {
+        let Ok(entries) = std::fs::read_dir(&base) else { continue };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if file_name.starts_with('.') || file_name.eq_ignore_ascii_case("README.md") {
+                continue;
+            }
+            if !path.is_file() || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen_paths.insert(canonical.clone()) {
+                continue;
+            }
+            let head = std::fs::File::open(&path)
+                .ok()
+                .and_then(|mut f| {
+                    use std::io::Read;
+                    let mut buf = vec![0u8; 4096];
+                    let n = f.read(&mut buf).ok()?;
+                    buf.truncate(n);
+                    Some(String::from_utf8_lossy(&buf).into_owned())
+                })
+                .unwrap_or_default();
+            let (fm_name, fm_desc) = super::parse_skill_frontmatter(&head);
+            let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("agent");
+            let name = fm_name.unwrap_or_else(|| stem.to_string());
+            let search = name.to_lowercase();
+            if !seen_names.insert(search.clone()) {
+                continue;
+            }
+            items.push(Candidate {
+                sent: format!("@{name}"),
+                label: format!("@{name}"),
+                detail: fm_desc.unwrap_or_default(),
+                path: canonical,
+                kind: Kind::Agent,
+                search,
+                base: 0,
+                depth: 0,
+            });
+        }
+    }
+    items.sort_by(|a, b| a.search.cmp(&b.search));
+    items
+}
+
+/// Cached list of discovered custom roles/agents so typing `@` or `/` never blocks on disk I/O.
+fn discovered_agents(project_root: Option<&Path>) -> Vec<Candidate> {
+    use std::sync::{Mutex, OnceLock};
+    type AgentCache = Option<(Option<PathBuf>, Instant, Vec<Candidate>)>;
+    static CACHE: OnceLock<Mutex<AgentCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let key = project_root.map(Path::to_path_buf);
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_root, built, items)) = guard.as_ref()
+        && cached_root == &key
+        && built.elapsed() < STALE
+    {
+        return items.clone();
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let items = discover_agents_in(project_root, home.as_deref());
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, Instant::now(), items.clone()));
     }
     items
 }
@@ -523,6 +630,7 @@ fn skill_matches_from(
     query: &str,
     prefix: char,
     app_skills: &[crate::model::SkillDoc],
+    agents: &[Candidate],
     include_perks: bool,
 ) -> Vec<Candidate> {
     let mut seen = std::collections::HashSet::new();
@@ -533,6 +641,13 @@ fn skill_matches_from(
             seen.insert(perk.search.clone());
             items.push(perk);
         }
+    }
+
+    for agent in agents {
+        if !seen.insert(agent.search.clone()) {
+            continue;
+        }
+        items.push(agent.clone());
     }
 
     for sk in app_skills {
@@ -651,21 +766,30 @@ impl Workspace {
         .detach();
     }
 
-    /// What matches the query, best first. With no query, the files nearest the top.
-    fn mention_matches(&self, query: &str) -> Vec<&Candidate> {
-        let Some(index) = self.mention_index.as_ref().filter(|i| i.project == self.current_project().path) else {
-            return Vec::new();
-        };
+    /// What matches the query, best first. With no query, discovered roles then files nearest the top.
+    fn mention_matches(&self, query: &str) -> Vec<Candidate> {
+        let agents = discovered_agents(self.current_project().path.as_deref());
+        let index = self.mention_index.as_ref().filter(|i| i.project == self.current_project().path);
         let query: Vec<char> = query.to_lowercase().chars().collect();
         if query.is_empty() {
-            let mut files: Vec<&Candidate> = index.items.iter().filter(|c| !matches!(c.kind, Kind::Symbol(_))).collect();
-            files.sort_by(|a, b| (a.depth, a.kind == Kind::File, &a.search).cmp(&(b.depth, b.kind == Kind::File, &b.search)));
-            files.truncate(SHOWN);
-            return files;
+            let mut out = agents;
+            if let Some(index) = index {
+                let mut files: Vec<&Candidate> = index.items.iter().filter(|c| !matches!(c.kind, Kind::Symbol(_))).collect();
+                files.sort_by(|a, b| (a.depth, a.kind == Kind::File, &a.search).cmp(&(b.depth, b.kind == Kind::File, &b.search)));
+                out.extend(files.into_iter().take(SHOWN.saturating_sub(out.len())).cloned());
+            }
+            out.truncate(SHOWN);
+            return out;
         }
-        let mut ranked: Vec<(i32, &Candidate)> = index.items.iter().filter_map(|c| score(&query, c).map(|s| (s, c))).collect();
+        let mut ranked: Vec<(i32, &Candidate)> = agents
+            .iter()
+            .filter_map(|c| score(&query, c).map(|s| (s, c)))
+            .collect();
+        if let Some(index) = index {
+            ranked.extend(index.items.iter().filter_map(|c| score(&query, c).map(|s| (s, c))));
+        }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.search.len().cmp(&b.1.search.len())));
-        ranked.into_iter().take(SHOWN).map(|(_, c)| c).collect()
+        ranked.into_iter().take(SHOWN).map(|(_, c)| c.clone()).collect()
     }
 
     /// Files (not folders or symbols) whose path matches `query`, best first.
@@ -686,7 +810,8 @@ impl Workspace {
             .get(&self.current_project().path)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        skill_matches_from(query, prefix, app_skills, prefix == '/')
+        let agents = discovered_agents(self.current_project().path.as_deref());
+        skill_matches_from(query, prefix, app_skills, &agents, prefix == '/')
     }
 
     pub(super) fn accept_mention(&mut self, pick: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -724,6 +849,7 @@ impl Workspace {
         let added = mention(&item.label, item.sent.clone(), match item.kind {
             Kind::Symbol(_) => Glyph::Braces.path(),
             Kind::Skill => Glyph::Zap.path(),
+            Kind::Agent => Glyph::Sparkle.path(),
             Kind::Dir => icon_path(&item.path, true),
             Kind::File => icon_path(&item.path, false),
         });
@@ -891,8 +1017,7 @@ impl Workspace {
         let Some((trigger, at, query)) = self.mention_query(window, cx) else {
             return composer;
         };
-        let owned_skills;
-        let matches: Vec<&Candidate> = match trigger {
+        let matches: Vec<Candidate> = match trigger {
             MentionTrigger::Skill => {
                 let prefix = self
                     .composer
@@ -903,8 +1028,7 @@ impl Workspace {
                     .copied()
                     .map(|b| if b == b'/' { '/' } else { '$' })
                     .unwrap_or('/');
-                owned_skills = self.skill_matches(&query, prefix);
-                owned_skills.iter().collect()
+                self.skill_matches(&query, prefix)
             }
             MentionTrigger::File => self.mention_matches(&query),
         };
@@ -914,7 +1038,7 @@ impl Workspace {
             rows = rows.child(
                 row().h(px(28.)).px_2().gap_2().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).map(|s| {
                     if trigger == MentionTrigger::Skill {
-                        s.child("No matching commands or skills")
+                        s.child("No matching commands, roles, or skills")
                     } else if self.mention_index.as_ref().is_none_or(|i| i.project != self.current_project().path) {
                         s.child(spinner(colors)).child("Indexing files…")
                     } else {
@@ -927,6 +1051,7 @@ impl Workspace {
             let icon_el = match item.kind {
                 Kind::Symbol(_) => icon(Glyph::Braces),
                 Kind::Skill => icon(Glyph::Zap),
+                Kind::Agent => icon(Glyph::Sparkle),
                 Kind::Dir => icon(IconName::Folder),
                 Kind::File => icon(gpui_component::Icon::empty().path(icon_path(&item.path, false))),
             };
@@ -941,7 +1066,7 @@ impl Workspace {
                     .cursor_pointer()
                     .when(i == active, |r| r.bg(rgb(colors.selected)))
                     .hover(|r| r.bg(rgb(colors.popover_hover)))
-                    .child(icon_el.size(px(13.)).text_color(rgb(if matches!(item.kind, Kind::Symbol(_) | Kind::Skill) { colors.blue } else { colors.muted })))
+                    .child(icon_el.size(px(13.)).text_color(rgb(if matches!(item.kind, Kind::Symbol(_) | Kind::Skill | Kind::Agent) { colors.blue } else { colors.muted })))
                     .child(
                         line_with_detail(
                             item.label.clone(),
@@ -956,6 +1081,7 @@ impl Workspace {
                         match item.kind {
                             Kind::Symbol(kind) => Some(kind),
                             Kind::Skill => Some("skill"),
+                            Kind::Agent => Some("role"),
                             _ => None,
                         },
                         |s, kind| s.child(label(colors, kind).text_size(px(crate::theme::scaled_ui(11.)))),
@@ -1095,5 +1221,72 @@ mod tests {
         let text = "a😀b";
         assert_eq!(utf16(text, 5), 3);
         assert_eq!(byte(text, 3), 5);
+    }
+
+    #[test]
+    fn discovers_and_deduplicates_plugin_and_claude_agents() {
+        use super::{Kind, discover_agents_in};
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("chat-agents-test-{unique}"));
+        let proj = root.join("proj");
+        let home = root.join("home");
+        let plugin_agents = home.join(".gemini/config/plugins/ui-studio/agents");
+        let claude_agents = home.join(".claude/agents");
+        let proj_agents = proj.join(".agents/agents");
+        std::fs::create_dir_all(&plugin_agents).unwrap();
+        std::fs::create_dir_all(&claude_agents).unwrap();
+        std::fs::create_dir_all(&proj_agents).unwrap();
+
+        let renovator = plugin_agents.join("ui-renovator.md");
+        std::fs::write(
+            &renovator,
+            "---\nname: ui-renovator\ndescription: >-\n  Existing-app UI redesign\n  specialist.\n---\nBody\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&renovator, claude_agents.join("ui-renovator.md")).unwrap();
+
+        std::fs::write(
+            proj_agents.join("local-role.md"),
+            "---\nname: local-role\ndescription: Project-specific UI role.\n---\n",
+        )
+        .unwrap();
+
+        let found = discover_agents_in(Some(&proj), Some(&home));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(found.len(), 2);
+        let local = found.iter().find(|c| c.label == "@local-role").unwrap();
+        assert_eq!(local.sent, "@local-role");
+        assert_eq!(local.detail, "Project-specific UI role.");
+        assert!(local.kind == Kind::Agent);
+
+        let ui = found.iter().find(|c| c.label == "@ui-renovator").unwrap();
+        assert_eq!(ui.sent, "@ui-renovator");
+        assert_eq!(ui.detail, "Existing-app UI redesign specialist.");
+        assert!(ui.kind == Kind::Agent);
+    }
+
+    #[test]
+    fn skill_matches_includes_roles_with_at_prefix() {
+        use super::{Candidate, Kind, skill_matches_from};
+        let agents = vec![Candidate {
+            label: "@ui-renovator".to_string(),
+            detail: "Redesign existing apps.".to_string(),
+            sent: "@ui-renovator".to_string(),
+            path: Path::new("/tmp/ui-renovator.md").to_path_buf(),
+            kind: Kind::Agent,
+            search: "ui-renovator".to_string(),
+            base: 0,
+            depth: 0,
+        }];
+        let matches = skill_matches_from("renov", '/', &[], &agents, true);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].label, "@ui-renovator");
+        assert_eq!(matches[0].sent, "@ui-renovator");
+        assert!(matches[0].kind == Kind::Agent);
     }
 }

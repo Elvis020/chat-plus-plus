@@ -1581,11 +1581,23 @@ impl Workspace {
                         // While dictating, the live words stand in for the input.
                         Some(voice) => self.voice_live(voice, colors, window, cx).into_any_element(),
                         // No padding of its own, so its text starts at its top-left and chips land true.
-                        None => div()
-                            .relative()
-                            .child(Input::new(&self.composer).appearance(false).p_0())
-                            .child(self.chip_overlay(colors))
-                            .into_any_element(),
+                        None => {
+                            let composer_font = self
+                                .settings
+                                .composer_font_size
+                                .unwrap_or_else(|| crate::theme::scaled_ui(14.));
+                            div()
+                                .relative()
+                                .text_size(px(composer_font))
+                                .child(
+                                    Input::new(&self.composer)
+                                        .appearance(false)
+                                        .p_0()
+                                        .text_size(px(composer_font)),
+                                )
+                                .child(self.chip_overlay(colors))
+                                .into_any_element()
+                        }
                     }),
             )
             .child(match voice {
@@ -1618,11 +1630,33 @@ impl Workspace {
                     // Cluster 2: Unified Agent | Model | Effort glass capsule
                     .child(model_group)
                     .child(div().flex_1())
-                    // Cluster 3: Mic + Stop + Queue / Steer split button
+                    // Cluster 3: Side-question split + Mic + Stop + Queue / Steer split button
                     .child(
                         row()
                             .gap(px(4.))
                             .items_center()
+                            .child(
+                                compact_icon_button(
+                                    colors,
+                                    "composer-side-question",
+                                    Glyph::Columns,
+                                    if self.side_question.is_some() {
+                                        "Close side question · Esc"
+                                    } else {
+                                        "Side question in split chat · /btw"
+                                    },
+                                )
+                                .when(self.side_question.is_some(), |s| {
+                                    s.bg(rgb(colors.blue_tint)).text_color(rgb(colors.blue))
+                                })
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    if s.side_question.is_some() {
+                                        s.close_side_question(window, cx);
+                                    } else {
+                                        s.open_side_question(None, window, cx);
+                                    }
+                                })),
+                            )
                             .children(mic)
                             .children(stop)
                             .child(send),

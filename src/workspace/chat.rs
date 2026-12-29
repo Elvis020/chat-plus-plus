@@ -1208,6 +1208,7 @@ impl Workspace {
 
     pub(super) fn image_lightbox_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (path, _label_text) = self.preview_image.as_ref()?;
+        let colors = palette(cx);
         let img_path = path.clone();
 
         Some(
@@ -1217,7 +1218,7 @@ impl Workspace {
                 .occlude()
                 .absolute()
                 .inset_0()
-                .bg(Hsla::from(rgb(0x000000)).opacity(0.72))
+                .bg(rgba(colors.scrim))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1816,11 +1817,14 @@ impl Workspace {
             crate::shadow_verifier::ShadowVerifyStatus::Passed => Some(
                 row()
                     .id(("shadow-verify-passed", thread.id))
+                    .flex_shrink_0()
                     .h(px(24.))
                     .px(px(10.))
                     .gap(px(6.))
                     .rounded_full()
                     .bg(rgb(colors.green_tint))
+                    .border_1()
+                    .border_color(Hsla::from(rgb(colors.green)).opacity(0.28))
                     .text_size(px(crate::theme::scaled_ui(11.5)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(colors.green))
@@ -1844,15 +1848,28 @@ impl Workspace {
         let has_prompt_pills = steps
             .iter()
             .any(|s| matches!(s.action, NextStepAction::Prompt(_)));
+        let has_steps = !steps.is_empty();
 
-        let mut bar_row = div()
-            .flex()
+        let mut left_group = row()
+            .flex_1()
+            .min_w_0()
             .flex_wrap()
             .items_center()
-            .gap(px(6.));
+            .gap_x(px(8.))
+            .gap_y(px(6.));
 
         if let Some(badge) = passed_badge {
-            bar_row = bar_row.child(badge);
+            left_group = left_group.child(badge);
+            if has_steps {
+                left_group = left_group.child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .mx(px(2.))
+                        .bg(rgb(colors.row_border)),
+                );
+            }
         }
 
         for (idx, step) in steps.into_iter().enumerate() {
@@ -1984,8 +2001,15 @@ impl Workspace {
                         .into_any_element()
                 }
             };
-            bar_row = bar_row.child(pill);
+            left_group = left_group.child(pill);
         }
+
+        let mut bar_row = row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(left_group);
 
         if has_prompt_pills {
             let mode_tip = if auto_submit {
@@ -1996,7 +2020,7 @@ impl Workspace {
             bar_row = bar_row.child(
                 row()
                     .id("next-step-mode-toggle")
-                    .ml_auto()
+                    .flex_shrink_0()
                     .h(px(22.))
                     .px(px(7.))
                     .gap(px(4.))
@@ -2019,7 +2043,8 @@ impl Workspace {
                 .flex_shrink_0()
                 .w_full()
                 .px_5()
-                .pb(px(5.))
+                .pt(px(6.))
+                .pb(px(8.))
                 .child(div().w_full().max_w(px(COLUMN)).mx_auto().child(bar_row)),
         )
     }
@@ -2962,6 +2987,7 @@ mod tests {
             diffs: vec![],
             output: String::new(),
             locations: vec![],
+            subagent: None,
         });
         let failed_tool = Block::Tool(ToolCall {
             id: "2".into(),
@@ -2971,6 +2997,7 @@ mod tests {
             diffs: vec![],
             output: String::new(),
             locations: vec![],
+            subagent: None,
         });
         let running_tool = Block::Tool(ToolCall {
             id: "3".into(),
@@ -2980,6 +3007,7 @@ mod tests {
             diffs: vec![],
             output: String::new(),
             locations: vec![],
+            subagent: None,
         });
         let plan = vec![
             (Step::Done, "Read files".to_string()),
@@ -3039,6 +3067,7 @@ mod tests {
             }],
             output: String::new(),
             locations: vec![],
+            subagent: None,
         });
         let read_only = Block::Tool(ToolCall {
             id: "1".into(),
@@ -3048,6 +3077,7 @@ mod tests {
             diffs: vec![],
             output: String::new(),
             locations: vec![std::path::PathBuf::from("src/a.rs")],
+            subagent: None,
         });
         let done_edit = Block::Tool(ToolCall {
             id: "2".into(),
@@ -3061,6 +3091,7 @@ mod tests {
             }],
             output: String::new(),
             locations: vec![],
+            subagent: None,
         });
         let running_edit = Block::Tool(ToolCall {
             id: "3".into(),
@@ -3070,6 +3101,7 @@ mod tests {
             diffs: vec![],
             output: String::new(),
             locations: vec![std::path::PathBuf::from("src/workspace.rs")],
+            subagent: None,
         });
         let blocks = vec![
             old_turn,
@@ -3128,6 +3160,7 @@ mod tests {
             diffs: vec![],
             output: String::new(),
             locations: file.map(|f| vec![f.into()]).unwrap_or_default(),
+            subagent: None,
         })
     }
 
