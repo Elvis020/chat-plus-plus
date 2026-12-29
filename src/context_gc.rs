@@ -236,6 +236,7 @@ mod tests {
             diffs: Vec::new(),
             output,
             locations: vec![PathBuf::from(path)],
+            subagent: None,
         })
     }
 
@@ -252,6 +253,7 @@ mod tests {
             }],
             output: "ok".to_string(),
             locations: vec![PathBuf::from(path)],
+            subagent: None,
         })
     }
 

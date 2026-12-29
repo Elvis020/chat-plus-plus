@@ -237,12 +237,31 @@ pub fn curate_deltas(
                 evidence_turn_id,
                 auto_activate,
             } => {
-                let clean = rule_text.trim();
+                let redacted = redact_secrets(rule_text);
+                let clean = redacted.trim();
                 if clean.is_empty() {
                     continue;
                 }
                 let scope = scope_glob.trim().to_string();
                 let id = bullet_id(project_root, *kind, &scope, clean);
+
+                // Conservative contradiction superseding (Etch-style): when a new
+                // Convention/AntiPattern explicitly replaces an old value ("X instead of Y",
+                // "drop Y", "not Y") or announces a change on the same subject, deprecate
+                // the superseded bullet while preserving bitemporal history (`valid_until`).
+                if matches!(kind, MemoryKind::Convention | MemoryKind::AntiPattern) {
+                    for old in &mut bullets {
+                        if old.id != id
+                            && old.valid_until.is_none()
+                            && matches!(old.kind, MemoryKind::Convention | MemoryKind::AntiPattern)
+                            && is_superseded_by(&old.rule_text, clean)
+                        {
+                            old.state = BulletState::Deprecated;
+                            old.valid_until = Some(now_ms);
+                        }
+                    }
+                }
+
                 if let Some(slot) = bullets.iter_mut().find(|b| b.id == id) {
                     slot.helpful_count = slot.helpful_count.saturating_add(1);
                     slot.last_used_at = now_ms;
@@ -252,7 +271,7 @@ pub fn curate_deltas(
                         slot.state = BulletState::Active;
                     }
                 } else {
-                    let state = if *auto_activate && *kind == MemoryKind::Command {
+                    let state = if *auto_activate {
                         BulletState::Active
                     } else {
                         BulletState::Staged
@@ -459,7 +478,7 @@ pub fn reflect_high_signal_turn(
             kind: MemoryKind::AntiPattern,
             scope_glob: String::new(),
             rule_text: format!(
-                "Batch `{tag}` passes instead of repeating sequential `{tag}` calls ({count}x loop observed)."
+                "Batch `{tag}` passes instead of repeating sequential `{tag}` calls."
             ),
             evidence_turn_id: None,
             auto_activate: false,
@@ -568,9 +587,673 @@ pub fn record_verifier_observation(
     }
 }
 
+/// Redact secrets, tokens, private blocks, and credentials BEFORE truncation
+/// so slicing for length can never sever a secret's marker from its value.
+pub fn redact_secrets(raw: &str) -> String {
+    let mut s = raw.to_string();
+
+    // 1. Strip <private>...</private> blocks.
+    while let Some(start) = s.find("<private>") {
+        if let Some(end_rel) = s[start..].find("</private>") {
+            s.replace_range(start..start + end_rel + "</private>".len(), "[REDACTED]");
+        } else {
+            s.replace_range(start.., "[REDACTED]");
+            break;
+        }
+    }
+
+    // 2. Strip PEM private key blocks.
+    while let Some(start) = s.find("-----BEGIN ") {
+        if let Some(end_marker) = s[start..].find("-----END ") {
+            let after_end = start + end_marker;
+            let stop = s[after_end..]
+                .find('\n')
+                .map_or(s.len(), |n| after_end + n);
+            s.replace_range(start..stop, "[REDACTED_KEY]");
+        } else {
+            s.replace_range(start.., "[REDACTED_KEY]");
+            break;
+        }
+    }
+
+    // 3. Redact line-by-line credentials, Bearer tokens, URL passwords, and known key prefixes.
+    let mut out_lines = Vec::new();
+    for line in s.lines() {
+        let mut line_out = redact_line_secrets(line);
+        // Redact known API key prefixes & JWTs inside tokens.
+        line_out = redact_prefixed_tokens(&line_out);
+        out_lines.push(line_out);
+    }
+    out_lines.join("\n")
+}
+
+fn redact_line_secrets(line: &str) -> String {
+    let mut out = line.to_string();
+    let lower = out.to_ascii_lowercase();
+
+    // URL embedded credentials: scheme://user:pass@host
+    if let Some(scheme_pos) = lower.find("://") {
+        let after_scheme = scheme_pos + 3;
+        if let Some(at_rel) = out[after_scheme..].find('@') {
+            let auth = &out[after_scheme..after_scheme + at_rel];
+            if auth.contains(':') && !auth.contains(' ') && !auth.contains('/') {
+                out.replace_range(after_scheme..after_scheme + at_rel, "[REDACTED]");
+            }
+        }
+    }
+
+    // Bearer tokens
+    if let Some(pos) = out.to_ascii_lowercase().find("bearer ") {
+        let val_start = pos + "bearer ".len();
+        let val_end = out[val_start..]
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .map_or(out.len(), |n| val_start + n);
+        if val_end > val_start + 6 {
+            out.replace_range(val_start..val_end, "[REDACTED]");
+        }
+    }
+
+    // KEY/TOKEN/SECRET/PASSWORD=value assignments
+    let tokens: Vec<String> = out
+        .split_whitespace()
+        .map(|tok| {
+            if let Some(eq) = tok.find('=') {
+                let lhs = tok[..eq].to_ascii_uppercase();
+                let rhs = &tok[eq + 1..];
+                let sensitive = ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "PRIVATE_KEY", "ACCESS_KEY"]
+                    .iter()
+                    .any(|k| lhs.contains(k));
+                let placeholder = rhs.starts_with('$') || rhs.starts_with('<') || rhs.starts_with('{') || rhs.is_empty();
+                if sensitive && !placeholder {
+                    return format!("{}=[REDACTED]", &tok[..eq]);
+                }
+            }
+            tok.to_string()
+        })
+        .collect();
+    tokens.join(" ")
+}
+
+fn redact_prefixed_tokens(line: &str) -> String {
+    const PREFIXES: [&str; 8] = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "AIza",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+    ];
+    let tokens: Vec<String> = line
+        .split_whitespace()
+        .map(|tok| {
+            let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+            let is_jwt = trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 && trimmed.len() > 24;
+            let has_prefix = PREFIXES
+                .iter()
+                .any(|p| trimmed.starts_with(p) && trimmed.len() >= p.len() + 10);
+            if is_jwt || has_prefix {
+                "[REDACTED]".to_string()
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect();
+    tokens.join(" ")
+}
+
+fn key_terms(text: &str) -> Vec<String> {
+    const STOP: [&str; 26] = [
+        "the", "and", "for", "that", "this", "with", "from", "into", "instead", "user",
+        "rule", "always", "never", "make", "sure", "should", "dont", "not", "use", "using",
+        "have", "keep", "more", "than", "when", "only",
+    ];
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| w.len() >= 3 && !STOP.contains(w))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Extract an explicitly replaced value from phrases like "vitest instead of jest",
+/// "drop redis", or "not 60".
+fn extract_replaced_value(new_lower: &str) -> Option<String> {
+    for marker in ["instead of ", "rather than ", "replace ", "drop ", "stop using "] {
+        if let Some(pos) = new_lower.find(marker) {
+            let rest = new_lower[pos + marker.len()..].trim();
+            let word: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if word.len() >= 3 {
+                return Some(word);
+            }
+        }
+    }
+    None
+}
+
+/// Conservative contradiction check (Etch-style): returns true only when `new_rule`
+/// clearly supersedes `old_rule` rather than merely discussing a related topic.
+pub fn is_superseded_by(old_rule: &str, new_rule: &str) -> bool {
+    let old_lower = old_rule.to_ascii_lowercase();
+    let new_lower = new_rule.to_ascii_lowercase();
+    if old_lower == new_lower {
+        return false;
+    }
+    // 1. Explicit replacement naming the old value (e.g. "use vitest instead of jest" supersedes "use jest").
+    if let Some(replaced) = extract_replaced_value(&new_lower) {
+        let old_mentions_replaced = old_lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .any(|w| w == replaced);
+        if old_mentions_replaced {
+            return true;
+        }
+    }
+    // 2. Shared subject with explicit change marker ("moved to", "replaces", "switched to", "now use").
+    let announces_change = ["moved to ", "replaces ", "switched to ", "switch to ", "now use ", "change of plan"]
+        .iter()
+        .any(|m| new_lower.contains(m));
+    if announces_change {
+        let old_terms = key_terms(&old_lower);
+        let new_terms = key_terms(&new_lower);
+        if !old_terms.is_empty() {
+            let overlap = old_terms.iter().filter(|t| new_terms.contains(t)).count();
+            if overlap >= 2 && overlap * 2 >= old_terms.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strip inline image markdown `![...](<...>)`, fenced code blocks, and quote chips
+/// before checking whether a user message states a durable standing rule or decision.
+fn clean_user_rule_text(raw: &str) -> String {
+    // Drop fenced code blocks so pasted snippets never trigger preference/decision rules.
+    let mut no_code = String::new();
+    let mut in_fence = false;
+    for line in raw.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            no_code.push_str(line);
+            no_code.push('\n');
+        }
+    }
+    let mut s = redact_secrets(&no_code);
+    while let Some(start) = s.find("![") {
+        let Some(end_rel) = s[start..].find(')') else {
+            break;
+        };
+        s.replace_range(start..=start + end_rel, " ");
+    }
+    if let Some(arrow) = s.find(") ->")
+        && s[..arrow].contains("<chip:")
+    {
+        s = s[arrow + 4..].to_string();
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_sentences(text: &str) -> Vec<&str> {
+    text.split(['.', '!', '\n'])
+        .map(str::trim)
+        .filter(|s| s.len() >= 12)
+        .collect()
+}
+
+/// Extract a durable user preference, correction, or architectural decision from
+/// the specific matching sentence(s) of a prompt (skipping one-turn-only requests,
+/// questions, code blocks, and pasted logs > 1,500 bytes).
+pub fn extract_standing_rule(user_text: &str) -> Option<(MemoryKind, String)> {
+    if user_text.len() > 1_500 {
+        return None;
+    }
+    let cleaned = clean_user_rule_text(user_text);
+    let trimmed = cleaned.trim();
+    if trimmed.len() < 16 || trimmed.starts_with('/') {
+        return None;
+    }
+    let lower_all = trimmed.to_ascii_lowercase();
+    if lower_all.starts_with("write a handoff note")
+        || lower_all.starts_with("this is just a handoff")
+        || lower_all.starts_with("update existing index docs")
+        || lower_all.starts_with("commit and push")
+    {
+        return None;
+    }
+
+    let sentences = split_sentences(trimmed);
+    let candidates: Vec<&str> = if sentences.is_empty() {
+        vec![trimmed]
+    } else {
+        sentences
+    };
+
+    for sentence in candidates {
+        let lower = sentence.to_ascii_lowercase();
+        let has_permanent = lower.contains("always ") || lower.contains("never ");
+        let is_one_turn_only = [
+            "for now",
+            "just acknowledge",
+            "do not write code",
+            "don't write code",
+            "this time only",
+            "only for this",
+        ]
+        .iter()
+        .any(|m| lower.contains(m));
+        if is_one_turn_only && !has_permanent {
+            continue;
+        }
+
+        let is_anti = [
+            "don't use ",
+            "do not use ",
+            "never use ",
+            "never ",
+            "don't like ",
+            "do not like ",
+            "don't want ",
+            "should not ",
+            "shouldn't ",
+            "no layout shift",
+            "no double ",
+            "no resizing",
+            "without layout shift",
+            "stop using ",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+
+        let is_decision = [
+            "we decided to ",
+            "let's go with ",
+            "change of plan",
+            "we will use ",
+            "switch to ",
+            "instead of ",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+
+        let is_convention = [
+            "always ",
+            "throughout the whole app",
+            "across the whole app",
+            "across all routes",
+            "all routes",
+            "every route",
+            "make sure ",
+            "keep buttons ",
+            "should be the same",
+            "use the button ",
+            "remember ",
+            "must be ",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+
+        if !is_anti && !is_decision && !is_convention {
+            continue;
+        }
+        if sentence.ends_with('?') && !is_anti && !lower.contains("make sure") && !lower.contains("always ") {
+            continue;
+        }
+
+        let kind = if is_anti && !is_decision {
+            MemoryKind::AntiPattern
+        } else {
+            MemoryKind::Convention
+        };
+        let prefix = if is_decision { "Decision: " } else { "User rule: " };
+        let mut rule = sentence.to_string();
+        if rule.chars().count() > 170 {
+            rule = rule.chars().take(169).collect::<String>() + "…";
+        }
+        return Some((kind, format!("{prefix}{rule}")));
+    }
+    None
+}
+
+fn normalize_shell_cmd(title: &str) -> String {
+    let trimmed = title.trim();
+    // For chained commands like `cd dir && cargo test`, take the last substantive segment.
+    let last = trimmed
+        .rsplit([';', '&'])
+        .map(str::trim)
+        .find(|seg| {
+            !seg.is_empty()
+                && !seg.starts_with("cd ")
+                && !seg.starts_with("echo ")
+                && !seg.starts_with("printf ")
+                && *seg != "pwd"
+        })
+        .unwrap_or(trimmed);
+    last.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn first_error_line(output: &str) -> Option<String> {
+    let redacted = redact_secrets(output);
+    let chosen = redacted
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            let low = l.to_ascii_lowercase();
+            !l.is_empty()
+                && (low.contains("error")
+                    || low.contains("failed")
+                    || low.contains("panic")
+                    || low.contains("cannot ")
+                    || low.contains("not found"))
+        })
+        .or_else(|| redacted.lines().rev().map(str::trim).find(|l| !l.is_empty()))?;
+    let mut s = chosen.to_string();
+    if s.chars().count() > 100 {
+        s = s.chars().take(99).collect::<String>() + "…";
+    }
+    Some(s)
+}
+
+/// Deterministic Fix distillation (Etch-style): detect a command that failed,
+/// followed by file edits, followed by the same command passing in the same turn.
+pub fn distill_turn_fixes(turn_blocks: &[crate::model::Block]) -> Vec<String> {
+    use crate::agent::{Kind, Status};
+    use crate::model::Block;
+
+    struct FailedCmd {
+        norm_cmd: String,
+        err_line: String,
+        edited_files: Vec<String>,
+    }
+
+    let mut failed: Vec<FailedCmd> = Vec::new();
+    let mut fixes: Vec<String> = Vec::new();
+
+    for block in turn_blocks {
+        let Block::Tool(tool) = block else { continue };
+        if !tool.diffs.is_empty() {
+            for diff in &tool.diffs {
+                let name = crate::model::folder_name(&diff.path);
+                for f in &mut failed {
+                    if !f.edited_files.contains(&name) && f.edited_files.len() < 4 {
+                        f.edited_files.push(name.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        if tool.kind != Kind::Execute || tool.title.trim().is_empty() {
+            continue;
+        }
+        let norm = normalize_shell_cmd(&tool.title);
+        if norm.is_empty() {
+            continue;
+        }
+        match tool.status {
+            Status::Failed => {
+                if !failed.iter().any(|f| f.norm_cmd == norm) {
+                    let err_line = first_error_line(&tool.output)
+                        .unwrap_or_else(|| "command failed".to_string());
+                    failed.push(FailedCmd {
+                        norm_cmd: norm,
+                        err_line,
+                        edited_files: Vec::new(),
+                    });
+                }
+            }
+            Status::Done => {
+                if let Some(pos) = failed.iter().position(|f| {
+                    !f.edited_files.is_empty()
+                        && (f.norm_cmd == norm || norm.contains(&f.norm_cmd))
+                }) {
+                    let resolved = failed.remove(pos);
+                    let cmd_short = if resolved.norm_cmd.chars().count() > 48 {
+                        resolved.norm_cmd.chars().take(47).collect::<String>() + "…"
+                    } else {
+                        resolved.norm_cmd
+                    };
+                    let fix = format!(
+                        "Fix `{cmd_short}` ({}): edited {}",
+                        resolved.err_line,
+                        resolved.edited_files.join(", ")
+                    );
+                    if !fixes.contains(&fix) {
+                        fixes.push(fix);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fixes
+}
+
+/// Persist any deterministic fail→edit→pass fixes discovered in a completed turn.
+pub fn record_turn_fixes(
+    store: &crate::store::Store,
+    root: &Path,
+    turn_blocks: &[crate::model::Block],
+    now_ms: i64,
+) -> usize {
+    let project_root = root.to_string_lossy().into_owned();
+    if project_root.trim().is_empty() {
+        return 0;
+    }
+    let fixes = distill_turn_fixes(turn_blocks);
+    if fixes.is_empty() {
+        return 0;
+    }
+    let existing = store.load_ace_bullets(&project_root).unwrap_or_default();
+    let manifest_hash = compute_manifest_hash(root);
+    let deltas: Vec<MemoryDelta> = fixes
+        .into_iter()
+        .take(2)
+        .map(|rule_text| MemoryDelta::Add {
+            kind: MemoryKind::Convention,
+            scope_glob: String::new(),
+            rule_text,
+            evidence_turn_id: None,
+            auto_activate: true,
+        })
+        .collect();
+    let count = deltas.len();
+    let updated = curate_deltas(
+        &project_root,
+        &existing,
+        &deltas,
+        manifest_hash.as_deref(),
+        now_ms,
+    );
+    for bullet in &updated {
+        let _ = store.upsert_ace_bullet(bullet);
+    }
+    count
+}
+
+/// Persist a detected standing rule/correction from a user message directly into
+/// the project's active Tier-1 ACE memory so future sessions and handoffs obey it.
+pub fn record_user_standing_rule(
+    store: &crate::store::Store,
+    root: &Path,
+    user_text: &str,
+    now_ms: i64,
+) -> Option<String> {
+    let project_root = root.to_string_lossy().into_owned();
+    if project_root.trim().is_empty() {
+        return None;
+    }
+    let (kind, rule_text) = extract_standing_rule(user_text)?;
+    let existing = store.load_ace_bullets(&project_root).unwrap_or_default();
+    let manifest_hash = compute_manifest_hash(root);
+    let deltas = vec![MemoryDelta::Add {
+        kind,
+        scope_glob: String::new(),
+        rule_text: rule_text.clone(),
+        evidence_turn_id: None,
+        auto_activate: true,
+    }];
+    let updated = curate_deltas(
+        &project_root,
+        &existing,
+        &deltas,
+        manifest_hash.as_deref(),
+        now_ms,
+    );
+    for bullet in &updated {
+        let _ = store.upsert_ace_bullet(bullet);
+    }
+    Some(rule_text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_user_standing_rules_and_skips_noise() {
+        assert_eq!(extract_standing_rule("ok"), None);
+        assert_eq!(extract_standing_rule("/compact"), None);
+        assert_eq!(extract_standing_rule("what is this? ![Image 1](</tmp/a.png>)"), None);
+
+        let (kind, rule) = extract_standing_rule(
+            "i get layout shift on modal appearance, make sure it does not happen throughout the whole app",
+        )
+        .expect("layout shift rule should be captured");
+        assert_eq!(kind, MemoryKind::Convention);
+        assert!(rule.contains("layout shift"));
+
+        let (kind2, rule2) = extract_standing_rule(
+            "honestly i don't like the black color for activeness ![Image 1](</tmp/b.png>)",
+        )
+        .expect("color preference should be captured");
+        assert_eq!(kind2, MemoryKind::AntiPattern);
+        assert!(!rule2.contains("Image 1"));
+
+        // One-turn-only qualifier is ignored unless permanent ("always"/"never").
+        assert_eq!(
+            extract_standing_rule("do not write code for now, just acknowledge"),
+            None
+        );
+
+        // Decision extraction captures only the deciding sentence.
+        let (kind3, rule3) = extract_standing_rule(
+            "Looks great. Let's go with vitest instead of jest for unit tests.",
+        )
+        .expect("decision should be captured");
+        assert_eq!(kind3, MemoryKind::Convention);
+        assert!(rule3.starts_with("Decision: "));
+        assert!(rule3.contains("vitest instead of jest"));
+        assert!(!rule3.contains("Looks great"));
+    }
+
+    #[test]
+    fn redacts_secrets_before_truncation_and_storage() {
+        let raw = "Always use API_TOKEN=sk-1234567890abcdef123456 and Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature123 and <private>my secret</private>";
+        let cleaned = redact_secrets(raw);
+        assert!(!cleaned.contains("sk-1234567890"));
+        assert!(!cleaned.contains("eyJhbGci"));
+        assert!(!cleaned.contains("my secret"));
+        assert!(cleaned.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn supersedes_contradicted_rules_conservatively() {
+        let old = "Decision: Always use jest for unit tests";
+        let replacement = "Decision: Let's go with vitest instead of jest for unit tests";
+        assert!(is_superseded_by(old, replacement));
+        assert!(!is_superseded_by(
+            "User rule: Postgres holds the orders table",
+            "Decision: Drop redis for session caching"
+        ));
+
+        let b1 = curate_deltas(
+            "/repo",
+            &[],
+            &[MemoryDelta::Add {
+                kind: MemoryKind::Convention,
+                scope_glob: String::new(),
+                rule_text: old.to_string(),
+                evidence_turn_id: None,
+                auto_activate: true,
+            }],
+            None,
+            1_000,
+        );
+        assert_eq!(b1.len(), 1);
+        assert_eq!(b1[0].state, BulletState::Active);
+
+        let b2 = curate_deltas(
+            "/repo",
+            &b1,
+            &[MemoryDelta::Add {
+                kind: MemoryKind::Convention,
+                scope_glob: String::new(),
+                rule_text: replacement.to_string(),
+                evidence_turn_id: None,
+                auto_activate: true,
+            }],
+            None,
+            2_000,
+        );
+        assert_eq!(b2.len(), 2);
+        assert_eq!(b2[0].state, BulletState::Deprecated);
+        assert_eq!(b2[0].valid_until, Some(2_000));
+        assert_eq!(b2[1].state, BulletState::Active);
+    }
+
+    #[test]
+    fn distills_deterministic_fail_edit_pass_fixes() {
+        use crate::agent::{FileDiff, Kind, Status};
+        use crate::model::{Block, ToolCall};
+        use std::path::PathBuf;
+
+        let blocks = vec![
+            Block::Tool(ToolCall {
+                id: "1".into(),
+                title: "cd worker && npm run typecheck".into(),
+                kind: Kind::Execute,
+                status: Status::Failed,
+                diffs: vec![],
+                output: "src/index.ts(12,5): error TS2322: Type 'string' is not assignable".into(),
+                locations: vec![],
+                subagent: None,
+            }),
+            Block::Tool(ToolCall {
+                id: "2".into(),
+                title: "Edit src/index.ts".into(),
+                kind: Kind::Edit,
+                status: Status::Done,
+                diffs: vec![FileDiff {
+                    path: PathBuf::from("src/index.ts"),
+                    old: Some("a".into()),
+                    new: "b".into(),
+                }],
+                output: String::new(),
+                locations: vec![],
+                subagent: None,
+            }),
+            Block::Tool(ToolCall {
+                id: "3".into(),
+                title: "npm run typecheck".into(),
+                kind: Kind::Execute,
+                status: Status::Done,
+                diffs: vec![],
+                output: "0 errors".into(),
+                locations: vec![],
+                subagent: None,
+            }),
+        ];
+        let fixes = distill_turn_fixes(&blocks);
+        assert_eq!(fixes.len(), 1);
+        assert!(fixes[0].contains("npm run typecheck"));
+        assert!(fixes[0].contains("TS2322"));
+        assert!(fixes[0].contains("index.ts"));
+    }
 
     #[test]
     fn curator_deduplicates_promotes_and_invalidates_on_manifest_change() {

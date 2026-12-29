@@ -20,13 +20,13 @@ use std::path::{Path, PathBuf};
 /// multi-turn history to drop, and most of their total is repeated cache reads.
 pub const HEAVY_TURN_MIN_DEPTH: usize = 10;
 /// Total turn tokens (including cache reads) that trigger heavy-turn auto-handoff.
-pub const HEAVY_TURN_TOKENS: u64 = 1_000_000;
+pub const HEAVY_TURN_TOKENS: u64 = 800_000;
 /// Duration threshold (ms) paired with [`LONG_TURN_TOKENS`] for auto-handoff.
 pub const LONG_TURN_MS: u64 = 180_000;
-pub const LONG_TURN_TOKENS: u64 = 500_000;
+pub const LONG_TURN_TOKENS: u64 = 400_000;
 /// Thread depth paired with [`DEEP_THREAD_TURN_TOKENS`] for auto-handoff.
-pub const DEEP_THREAD_TURNS: usize = 30;
-pub const DEEP_THREAD_TURN_TOKENS: u64 = 500_000;
+pub const DEEP_THREAD_TURNS: usize = 25;
+pub const DEEP_THREAD_TURN_TOKENS: u64 = 350_000;
 
 /// Single-turn trace metrics extracted from a completed `TurnRecord` + spans.
 #[derive(Clone, Debug, Default)]
