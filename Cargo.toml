@@ -5,6 +5,11 @@ edition = "2024"
 rust-version = "1.88"
 description = "A native GPUI agent IDE: projects, threads, and a tabbed workspace around the chat"
 
+[features]
+default = []
+# Local-only personal integrations (excluded from public GitHub builds and releases).
+local-revisit = []
+
 [dependencies]
 gpui = "=0.2.2"
 gpui-component = { version = "=0.5.0", features = ["tree-sitter-languages", "webview"] }

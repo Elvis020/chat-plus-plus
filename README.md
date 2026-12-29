@@ -62,7 +62,7 @@ Inspect exactly what your agent sees in the right-hand **Context** panel:
 
 - Live token budget breakdown across instructions, skills, tools, and chat history
 - Cache hit rate, output volume, turn timeline chart, and top context spikes
-- Local codebase index status, workflow signals, and loaded instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`)
+- Local codebase index status ([codebase-indexer-extended](https://github.com/Elvis020/codebase-indexer-extended)), workflow signals, and loaded instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`)
 
 ## Code, Diffs & Git Workflow
 

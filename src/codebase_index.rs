@@ -14,6 +14,23 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Public GitHub repository for the companion `codebase-indexer` skill & docs workflow.
+pub const REPO_URL: &str = "https://github.com/Elvis020/codebase-indexer-extended";
+
+/// Whether a local `codebase-indexer` skill is installed under the user's home directory.
+pub fn local_skill_installed() -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return false;
+    };
+    [
+        ".agents/skills/codebase-indexer/SKILL.md",
+        ".claude/skills/codebase-indexer/SKILL.md",
+        ".codex/skills/codebase-indexer/SKILL.md",
+    ]
+    .iter()
+    .any(|rel| home.join(rel).is_file())
+}
+
 /// Concise instruction injected into sessions when `.codebase-indexer/docs/` exists.
 pub const SESSION_GUIDANCE: &str = concat!(
     "Codebase index docs exist in `.codebase-indexer/docs/`. ",

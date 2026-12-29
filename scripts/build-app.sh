@@ -2,20 +2,38 @@
 set -eu
 cd "$(dirname "$0")/.."
 mode="${CHAT_BUILD_MODE:-local}"
-shader_features=""
+extra_features="${CHAT_CARGO_FEATURES:-}"
+# Optional gitignored local-only build config (never present on GitHub Actions).
+if [ -z "${GITHUB_ACTIONS:-}" ] && [ -f ".local-build-features" ]; then
+  if [ -z "$extra_features" ]; then
+    extra_features=$(tr '\n' ',' < ".local-build-features" | sed 's/,[ ,]*$//; s/ //g')
+  fi
+fi
+if [ -z "${GITHUB_ACTIONS:-}" ] && [ -f ".local-build-env" ]; then
+  # shellcheck disable=SC1091
+  . "./.local-build-env"
+fi
 # GPUI normally compiles Metal shaders during the build. A cached Cargo tree can
 # still make a usable local build without an installed Metal SDK by stitching
 # the verified runtime shader source instead. Do not use this fallback when
 # Metal is available: precompiled shaders remain the normal release path.
 if ! xcrun --sdk macosx metal -v >/dev/null 2>&1; then
-  shader_features="--features gpui/runtime_shaders"
+  if [ -n "$extra_features" ]; then
+    extra_features="${extra_features},gpui/runtime_shaders"
+  else
+    extra_features="gpui/runtime_shaders"
+  fi
   printf 'Metal SDK unavailable; using GPUI runtime shaders.\n' >&2
+fi
+feature_flags=""
+if [ -n "$extra_features" ]; then
+  feature_flags="--features $extra_features"
 fi
 printf '%s\n' 'CHAT_BUILD_STAGE Compile'
 case "$mode" in
-  debug) cargo build --locked $shader_features ;;
-  local) cargo build --profile local --locked $shader_features ;;
-  release) cargo build --release --locked $shader_features ;;
+  debug) cargo build --locked $feature_flags ;;
+  local) cargo build --profile local --locked $feature_flags ;;
+  release) cargo build --release --locked $feature_flags ;;
   *) printf "Unknown build mode: %s\n" "$mode" >&2; exit 1 ;;
 esac
 printf '%s\n' 'CHAT_BUILD_STAGE Bundle'
@@ -68,9 +86,23 @@ if [ -z "$identity" ] && [ -f "$saved_identity_file" ]; then
 fi
 if [ -z "$identity" ]; then
   for kind in "Developer ID Application" "Apple Development"; do
-    identity=$(printf '%s\n' "$identities" | sed -n "s/.*\"\($kind: .*\)\"/\1/p" | head -n 1)
+    identity=$(printf '%s\n' "$identities" | sed -n "s/^ *[0-9][0-9]*) \([0-9A-F]\{40\}\) \"$kind: .*\"$/\1/p" | head -n 1)
     [ -n "$identity" ] && break
   done
+elif [ "$identity" != "-" ] && ! printf '%s' "$identity" | grep -qE '^[0-9A-Fa-f]{40}$'; then
+  # Resolve a certificate common name (such as Authority=... from install-app.sh)
+  # to a unique SHA-1 hash so duplicate keychain entries never fail codesign as ambiguous.
+  resolved=""
+  if [ -f "$saved_identity_file" ]; then
+    saved=$(tr -d '[:space:]' < "$saved_identity_file")
+    if [ -n "$saved" ] && printf '%s\n' "$identities" | grep -F "$saved" | grep -qF "\"$identity\""; then
+      resolved="$saved"
+    fi
+  fi
+  if [ -z "$resolved" ]; then
+    resolved=$(printf '%s\n' "$identities" | grep -F "\"$identity\"" | sed -n 's/^ *[0-9][0-9]*) \([0-9A-F]\{40\}\) ".*"$/\1/p' | head -n 1)
+  fi
+  [ -n "$resolved" ] && identity="$resolved"
 fi
 if [ -z "$identity" ]; then
   identity="-"

@@ -2,6 +2,10 @@
 build/
 .DS_Store
 .signing-identity
+.local-build-features
+.local-build-env
+.codebase-indexer/index.db*
+.codebase-indexer/notes.jsonl
 mockups
 poc
 mobile/bridge/target/
