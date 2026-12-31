@@ -275,6 +275,11 @@ fn action_commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
             Box::new(OpenPreferences),
         ),
         (
+            "Welcome Guide",
+            Glyph::Sparkle.into(),
+            Box::new(OpenOnboarding),
+        ),
+        (
             "Switch Build / Plan mode",
             Glyph::Brain.into(),
             Box::new(ToggleWorkMode),

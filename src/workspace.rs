@@ -29,6 +29,7 @@ mod missions;
 mod monitor_view;
 mod next_steps;
 mod notifications;
+mod onboarding;
 mod panes;
 mod particle_text;
 mod points;
@@ -119,6 +120,7 @@ actions!(
         OpenTerminal,
         ToggleTerminal,
         OpenPreferences,
+        OpenOnboarding,
         About,
         AddToChat,
         GoToDefinition,
@@ -647,6 +649,7 @@ pub struct Workspace {
     prefs_motion: bool,
     prefs_exit_generation: u64,
     prefs_focus: FocusHandle,
+    onboarding: onboarding::OnboardingState,
     /// The settings page showing, the search across them, and the page's scroll.
     prefs_section: preferences::Section,
     prefs_search: Entity<InputState>,
@@ -1066,6 +1069,7 @@ impl Workspace {
             }
         })
         .detach();
+        let settings_existed = crate::settings::settings_file_exists();
         let settings = Settings::load();
         let revisit_status = crate::revisit::detect(None, settings.revisit_ui_script.as_deref());
         let commit_message = git_panel::commit_input(settings.commit_box_height.is_some(), window, cx);
@@ -1082,6 +1086,8 @@ impl Workspace {
                 project.threads = store.load(project, &settings.agents, settings.agent, &mut next_thread);
             }
         }
+        let has_saved_threads = projects.iter().any(|p| !p.threads.is_empty());
+        let show_onboarding = settings.should_show_onboarding(settings_existed, has_saved_threads);
         let history_search = cx.new(|cx| InputState::new(window, cx).placeholder("Find commits"));
         cx.subscribe(&history_search, |s, _, e: &gpui_component::input::InputEvent, cx| match e {
             gpui_component::input::InputEvent::Change => cx.notify(),
@@ -1275,6 +1281,7 @@ impl Workspace {
             prefs_motion: false,
             prefs_exit_generation: 0,
             prefs_focus: cx.focus_handle(),
+            onboarding: onboarding::OnboardingState::new(show_onboarding, cx),
             prefs_section: Default::default(),
             prefs_search,
             pref_agent_name,
@@ -1525,6 +1532,9 @@ impl Workspace {
             workspace.select_thread(first, cx);
         }
         workspace.refresh_agent_auth();
+        if workspace.onboarding.open {
+            workspace.pick_initial_signed_in_agent(cx);
+        }
         workspace.start_git_watch(window, cx);
         workspace.start_prototype_pin_listener(window, cx);
         workspace.listen_for_notification_clicks(window, cx);
@@ -1544,7 +1554,11 @@ impl Workspace {
         })
         .detach();
         workspace.observe_composer(cx);
-        workspace.composer.update(cx, |s, cx| s.focus(window, cx));
+        if workspace.onboarding.open {
+            workspace.onboarding.focus.focus(window);
+        } else {
+            workspace.composer.update(cx, |s, cx| s.focus(window, cx));
+        }
         // Closing the window keeps the words and stops the microphone.
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -8541,6 +8555,7 @@ impl Workspace {
             TabKind::LoginTerminal { id, .. } => {
                 self.terminals.remove(&TerminalKey::Login(*id));
                 self.refresh_agent_auth();
+                self.maybe_resume_onboarding_after_login(cx);
             }
             _ => {}
         }
@@ -9724,6 +9739,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(Self::open_prefs))
+            .on_action(cx.listener(Self::open_onboarding))
             .on_action(cx.listener(|s, _: &GoToDefinition, window, cx| s.go_to_definition(window, cx)))
             .on_action(cx.listener(|s, _: &FindReferences, window, cx| s.find_references(window, cx)))
             .on_action(cx.listener(|s, _: &GoBack, _, cx| s.go_back(cx)))
@@ -9806,6 +9822,7 @@ impl Render for Workspace {
                     && s.popup.is_none()
                     && !s.launcher.open
                     && !s.prefs_open
+                    && !s.onboarding.open
                     && !(m.platform || m.control || m.alt || m.function)
                     && s.current_thread()
                         .is_some_and(|t| t.first_pending_permission().is_some())
@@ -9910,6 +9927,9 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(main)),
             )
             .child(self.status(window, cx))
+            .when(self.onboarding.is_visible(), |root| {
+                root.child(self.onboarding_view(window, cx))
+            })
             .children(wave_overlay)
             .when(self.launcher.open, |root| {
                 root.child(deferred(self.launcher_view(window, cx)).with_priority(4))

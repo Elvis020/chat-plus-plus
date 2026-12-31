@@ -194,6 +194,7 @@ fn main() {
                     name: "Chat".into(),
                     items: vec![
                         MenuItem::action("About Chat", About),
+                        MenuItem::action("Welcome Guide…", OpenOnboarding),
                         MenuItem::separator(),
                         MenuItem::action("Settings…", OpenPreferences),
                         MenuItem::separator(),

@@ -273,23 +273,17 @@ pub fn lint_gpui_source(rel_path: &str, source: &str, tier: UiLintTier) -> Vec<U
         if tier.includes(UiLintTier::Recommended)
             && !line_ignored(raw_line, "gpui/clickable-affordance")
             && code.contains(".on_click(")
+            && !has_clickable_affordance_for_on_click(&lines, idx)
         {
-            let window_start = idx.saturating_sub(24);
-            let window_end = (idx + 6).min(lines.len());
-            let has_cursor = lines[window_start..window_end]
-                .iter()
-                .any(|l| l.contains("cursor_pointer"));
-            if !has_cursor {
-                findings.push(UiLintFinding {
-                    file: rel_path.to_string(),
-                    line: line_no,
-                    rule: "gpui/clickable-affordance",
-                    tier: UiLintTier::Recommended,
-                    message: "Interactive `.on_click(...)` element is missing `.cursor_pointer()`"
-                        .into(),
-                    fix_hint: "add .cursor_pointer() and a visible .hover(...) state",
-                });
-            }
+            findings.push(UiLintFinding {
+                file: rel_path.to_string(),
+                line: line_no,
+                rule: "gpui/clickable-affordance",
+                tier: UiLintTier::Recommended,
+                message: "Interactive `.on_click(...)` element is missing `.cursor_pointer()`"
+                    .into(),
+                fix_hint: "add .cursor_pointer() and a visible .hover(...) state",
+            });
         }
 
         // 6. All: gpui/concentric-radius (nested corner radius >= immediate parent corner radius)
@@ -334,6 +328,78 @@ pub fn lint_gpui_source(rel_path: &str, source: &str, tier: UiLintTier) -> Vec<U
     }
 
     findings
+}
+
+fn has_clickable_affordance_for_on_click(lines: &[&str], idx: usize) -> bool {
+    const BUILTIN_CLICKABLES: &[&str] = &[
+        "Button::new(",
+        "Switch::new(",
+        "Radio::new(",
+        "Checkbox::new(",
+        "Item::new(",
+        "theme_swatch_card(",
+        "icon_button(",
+        "chrome_icon_button(",
+        "compact_icon_button(",
+        "toggle(",
+    ];
+
+    let raw_line = lines[idx];
+    let code = strip_rust_line_comment(raw_line);
+    if code.contains("cursor_pointer")
+        || BUILTIN_CLICKABLES.iter().any(|pat| code.contains(pat))
+    {
+        return true;
+    }
+
+    let on_click_indent = raw_line.len() - raw_line.trim_start().len();
+
+    // Check immediately following lines of the same chain.
+    let forward_end = (idx + 6).min(lines.len());
+    for line in &lines[idx + 1..forward_end] {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if indent < on_click_indent {
+            break;
+        }
+        if indent == on_click_indent && strip_rust_line_comment(line).contains("cursor_pointer") {
+            return true;
+        }
+    }
+
+    // Walk backward up the same builder chain (stopping when leaving the enclosing
+    // statement/item) to find `.cursor_pointer()` or a built-in clickable constructor.
+    let start = idx.saturating_sub(120);
+    for prev in (start..idx).rev() {
+        let line = lines[prev];
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        let prev_code = strip_rust_line_comment(line);
+        let indent = line.len() - trimmed.len();
+        if indent <= on_click_indent {
+            if prev_code.contains("cursor_pointer")
+                || BUILTIN_CLICKABLES.iter().any(|pat| prev_code.contains(pat))
+            {
+                return true;
+            }
+            if prev_code.trim_end().ends_with(';')
+                || prev_code.trim_start().starts_with("fn ")
+                || prev_code.trim_start().starts_with("pub ")
+            {
+                break;
+            }
+            if indent < on_click_indent && !trimmed.starts_with('.') {
+                break;
+            }
+        }
+    }
+
+    false
 }
 
 /// Lint a `/prototype` HTML screen against `tokens.css` / `kit.css` guardrails.
@@ -513,6 +579,34 @@ mod tests {
 
         assert!(lint_gpui_source("src/theme.rs", src, UiLintTier::All).is_empty());
         assert!(lint_gpui_source("src/workspace/demo.rs", src, UiLintTier::Off).is_empty());
+    }
+
+    #[test]
+    fn gpui_clickable_affordance_allows_builtin_controls_and_long_chains() {
+        let mut src = String::from(
+            r#"
+fn demo() {
+    let a = Switch::new("s")
+        .checked(true)
+        .on_click(|_, _, _| {});
+    let b = Button::new("b")
+        .label("Add")
+        .on_click(|_, _, _| {});
+    let c = Item::new("Theme")
+        .checked(true)
+        .on_click(|_, _| {});
+    let d = row()
+        .id("long-row")
+        .cursor_pointer()
+"#,
+        );
+        for _ in 0..35 {
+            src.push_str("        .child(div())\n");
+        }
+        src.push_str("        .on_click(|_, _, _| {});\n}\n");
+
+        let findings = lint_gpui_source("src/workspace/demo.rs", &src, UiLintTier::Recommended);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
     }
 
     #[test]

@@ -918,6 +918,11 @@ pub struct Settings {
     /// Confetti style thrown when a Git push or sync lands; defaults to full window shower.
     #[serde(default)]
     pub confetti: Confetti,
+    /// Whether the first-run welcome guide has been completed or skipped.
+    /// `None` on pre-existing configs is treated as already onboarded; fresh
+    /// installs without `settings.json` open onboarding automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_completed: Option<bool>,
 }
 
 /// How confetti celebrates a landed Git push or sync.
@@ -1004,6 +1009,7 @@ impl Default for Settings {
             last_active_project: None,
             manual_thread_order_projects: std::collections::BTreeSet::new(),
             confetti: Confetti::default(),
+            onboarding_completed: None,
         }
     }
 }
@@ -1028,7 +1034,21 @@ pub fn dir() -> Option<PathBuf> {
     })
 }
 
+/// Whether a saved `settings.json` already exists on disk (false on a fresh install).
+pub fn settings_file_exists() -> bool {
+    dir().is_some_and(|d| d.join("settings.json").is_file())
+}
+
 impl Settings {
+    /// Whether the full-window welcome guide should open automatically on launch.
+    pub fn should_show_onboarding(&self, settings_existed: bool, has_saved_threads: bool) -> bool {
+        match self.onboarding_completed {
+            Some(true) => false,
+            Some(false) => true,
+            None => !settings_existed && !has_saved_threads && self.projects.is_empty(),
+        }
+    }
+
     /// Whether the active resolved theme is the OpenCode dark preset.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_opencode_theme(&self, dark: bool) -> bool {
@@ -1826,5 +1846,29 @@ mod tests {
             restored.disabled_mcp_servers.get(&PathBuf::from("/repo")),
             Some(&vec!["noisy-mcp".to_string()])
         );
+    }
+
+    #[test]
+    fn onboarding_first_run_detection_and_persistence() {
+        let fresh = Settings::default();
+        assert!(fresh.should_show_onboarding(false, false));
+        assert!(!fresh.should_show_onboarding(true, false));
+        assert!(!fresh.should_show_onboarding(false, true));
+
+        let completed = Settings {
+            onboarding_completed: Some(true),
+            ..Default::default()
+        };
+        assert!(!completed.should_show_onboarding(false, false));
+
+        let forced = Settings {
+            onboarding_completed: Some(false),
+            ..Default::default()
+        };
+        assert!(forced.should_show_onboarding(true, true));
+
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&completed).unwrap()).unwrap();
+        assert_eq!(restored.onboarding_completed, Some(true));
     }
 }

@@ -545,7 +545,7 @@ impl Workspace {
     }
 
     /// Miniature workspace swatch card for a single light or dark theme.
-    fn theme_swatch_card(
+    pub(super) fn theme_swatch_card(
         colors: Palette,
         id: (&'static str, usize),
         preview: Palette,
@@ -946,7 +946,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn set_default_agent(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn set_default_agent(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.settings.agents.len() {
             self.settings.agent = index;
             let _ = self.settings.save();
