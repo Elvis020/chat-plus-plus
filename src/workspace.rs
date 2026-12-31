@@ -362,6 +362,14 @@ const ENTRANCE_WINDOW: Duration = Duration::from_millis(180);
 /// Files larger than this aren't opened in a tab.
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 
+fn should_arm_prompt_flight(
+    thread_busy: bool,
+    steer_now: bool,
+    can_steer_now: bool,
+) -> bool {
+    !thread_busy || (steer_now && can_steer_now)
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PromptFlight {
     pub thread_id: usize,
@@ -6803,12 +6811,23 @@ impl Workspace {
                 let final_text = Self::attach_pending_thread_context(t, text);
                 t.submit(shown, final_text, false);
                 t.queued.extend(held_queued);
-                s.launched_user_block = Some((thread_id, block_idx, Instant::now()));
-                if let Some(flight) = s.prompt_flight.borrow_mut().as_mut()
-                    && flight.thread_id == thread_id
-                    && flight.block_index.is_none()
+                let pushed = t.blocks.len() > block_idx
+                    && matches!(t.blocks.get(block_idx), Some(Block::User(_)));
+                if pushed {
+                    s.launched_user_block = Some((thread_id, block_idx, Instant::now()));
+                    if let Some(flight) = s.prompt_flight.borrow_mut().as_mut()
+                        && flight.thread_id == thread_id
+                        && flight.block_index.is_none()
+                    {
+                        flight.block_index = Some(block_idx);
+                    }
+                } else if s
+                    .prompt_flight
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|flight| flight.thread_id == thread_id)
                 {
-                    flight.block_index = Some(block_idx);
+                    *s.prompt_flight.borrow_mut() = None;
                 }
                 s.save_soon(cx);
                 cx.notify();
@@ -6823,6 +6842,14 @@ impl Workspace {
             thread.send(Command::Cancel);
             self.kill_thread_shells(thread_id);
             self.deferred_checkpoints.retain(|d| d.thread_id != thread_id);
+            if self
+                .prompt_flight
+                .borrow()
+                .as_ref()
+                .is_some_and(|flight| flight.thread_id == thread_id)
+            {
+                *self.prompt_flight.borrow_mut() = None;
+            }
             if let Some(pending) = self.pending_checkpoints.remove(&thread_id)
                 && let Some(t) = self.current_thread_mut()
             {
@@ -7082,9 +7109,11 @@ impl Workspace {
         let thread = &self.projects[project].threads[index];
         let now = Instant::now();
         let was_empty = thread.blocks.is_empty() && thread.problem.is_none();
+        let will_post_to_transcript =
+            should_arm_prompt_flight(thread.state.busy(), steer_now, thread.can_steer_now());
         self.composer_launch_at = Some(now);
         self.anchors.borrow_mut().remove("launched-user-bounds");
-        if !crate::motion::reduced() && !shown.trim().is_empty() {
+        if !crate::motion::reduced() && !shown.trim().is_empty() && will_post_to_transcript {
             *self.prompt_flight.borrow_mut() = Some(PromptFlight {
                 thread_id,
                 text: shown.clone().into(),
@@ -7162,21 +7191,19 @@ impl Workspace {
             let thread = &mut self.projects[project].threads[index];
             let block_idx = thread.blocks.len();
             let final_text = Self::attach_pending_thread_context(thread, text);
-            let mut pushed = false;
             if steer_now {
                 if thread.can_steer_now() {
                     let _ = thread.steer_now(shown, final_text);
-                    pushed = true;
                 } else if thread.can_interrupt_now() {
                     let _ = thread.interrupt_now(shown, final_text);
-                    pushed = true;
                 } else {
                     thread.queue_steer(shown, final_text);
                 }
             } else {
                 thread.submit(shown, final_text, false);
-                pushed = true;
             }
+            let pushed = thread.blocks.len() > block_idx
+                && matches!(thread.blocks.get(block_idx), Some(Block::User(_)));
             if pushed {
                 self.launched_user_block = Some((thread_id, block_idx, Instant::now()));
                 if let Some(flight) = self.prompt_flight.borrow_mut().as_mut()
@@ -7185,6 +7212,13 @@ impl Workspace {
                 {
                     flight.block_index = Some(block_idx);
                 }
+            } else if self
+                .prompt_flight
+                .borrow()
+                .as_ref()
+                .is_some_and(|flight| flight.thread_id == thread_id)
+            {
+                *self.prompt_flight.borrow_mut() = None;
             }
         }
         // `set_value` retains input history; cap mention metadata to the 32 most
@@ -7587,12 +7621,23 @@ impl Workspace {
             let block_idx = thread.blocks.len();
             let final_text = Self::attach_pending_thread_context(thread, text);
             thread.submit(shown, final_text, false);
-            self.launched_user_block = Some((thread_id, block_idx, Instant::now()));
-            if let Some(flight) = self.prompt_flight.borrow_mut().as_mut()
-                && flight.thread_id == thread_id
-                && flight.block_index.is_none()
+            let pushed = thread.blocks.len() > block_idx
+                && matches!(thread.blocks.get(block_idx), Some(Block::User(_)));
+            if pushed {
+                self.launched_user_block = Some((thread_id, block_idx, Instant::now()));
+                if let Some(flight) = self.prompt_flight.borrow_mut().as_mut()
+                    && flight.thread_id == thread_id
+                    && flight.block_index.is_none()
+                {
+                    flight.block_index = Some(block_idx);
+                }
+            } else if self
+                .prompt_flight
+                .borrow()
+                .as_ref()
+                .is_some_and(|flight| flight.thread_id == thread_id)
             {
-                flight.block_index = Some(block_idx);
+                *self.prompt_flight.borrow_mut() = None;
             }
         }
         self.active = 0;

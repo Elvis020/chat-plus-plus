@@ -64,6 +64,7 @@ struct TranscriptPlanKey {
     queued: usize,
     state: ThreadState,
     has_problem: bool,
+    pending_checkpoint: bool,
 }
 
 /// Presentation data that must remain stable while a virtual list scrolls.
@@ -1423,6 +1424,7 @@ impl Workspace {
             });
         }
         if thread.state == ThreadState::Running
+            && !self.pending_checkpoints.contains_key(&thread.id)
             && (mode == ActivityMode::Hidden
                 || !thread
                     .blocks
@@ -1487,6 +1489,7 @@ impl Workspace {
             queued: thread.queued.len(),
             state: thread.state,
             has_problem: thread.problem.is_some(),
+            pending_checkpoint: self.pending_checkpoints.contains_key(&thread.id),
         };
         let mut cache = self.transcript_plan.borrow_mut();
         if let Some((cached_key, plan)) = &cache.plan
@@ -2250,7 +2253,7 @@ impl Workspace {
     fn chat_plan_card(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Option<Div> {
         use crate::agent::Step;
         let busy = thread.state.busy();
-        if !busy {
+        if !busy || self.pending_checkpoints.contains_key(&thread.id) {
             return None;
         }
         let has_plan = !thread.plan.is_empty();
@@ -3029,49 +3032,34 @@ impl Workspace {
         let flight_overlay = if !crate::motion::reduced() {
             const FLIGHT_DURATION: Duration = Duration::from_millis(380);
             let now_inst = Instant::now();
-            let active_flight = {
-                let mut slot = self.prompt_flight.borrow_mut();
-                match slot.as_ref() {
-                    Some(flight) if flight.thread_id == thread.id => {
-                        let elapsed = now_inst.saturating_duration_since(flight.started_at);
-                        let landed_elapsed = flight
-                            .landed_at
-                            .map(|at| now_inst.saturating_duration_since(at));
-                        let (_, _, active) = crate::motion::prompt_flight_sample(
-                            elapsed,
-                            FLIGHT_DURATION,
-                            landed_elapsed,
-                            false,
-                        );
-                        if active {
-                            Some(flight.clone())
-                        } else {
-                            *slot = None;
-                            None
-                        }
-                    }
-                    _ => None,
-                }
-            };
+            let pending_checkpoint = self.pending_checkpoints.contains_key(&thread.id);
+            let active_flight = resolve_prompt_flight(
+                &mut self.prompt_flight.borrow_mut(),
+                thread,
+                pending_checkpoint,
+                now_inst,
+                FLIGHT_DURATION,
+            );
             active_flight.map(|flight| {
                 let anchors = self.anchors.borrow();
-                let root_bounds = anchors.get("chat-root").copied();
-                let composer_bounds = anchors.get("composer-box").copied();
+                let pane_bounds = anchors
+                    .get("transcript-pane")
+                    .copied()
+                    .unwrap_or_else(|| self.transcript.bounds());
                 let target_bounds = anchors.get("launched-user-bounds").copied();
-                let root_top = root_bounds.map_or(px(0.), |b| b.top());
-                let from_y = composer_bounds
-                    .map(|b| (b.top() - root_top + px(10.)).max(px(12.)))
-                    .unwrap_or_else(|| {
-                        root_bounds
-                            .map(|b| (b.size.height - px(120.)).max(px(12.)))
-                            .unwrap_or(px(360.))
-                    });
+                let pane_top = pane_bounds.top();
+                let pane_h = pane_bounds.size.height;
+                let from_y = if pane_h > px(0.) {
+                    (pane_h - px(44.)).max(px(12.))
+                } else {
+                    px(320.)
+                };
                 let to_y = if let Some(target) = target_bounds {
-                    (target.top() - root_top).max(px(12.))
+                    (target.top() - pane_top).max(px(12.))
                 } else if flight.was_empty {
                     px(12.)
                 } else {
-                    (from_y - px(96.)).max(px(12.))
+                    (from_y - px(44.)).max(px(12.))
                 };
                 let preview: String = flight
                     .text
@@ -3115,6 +3103,7 @@ impl Workspace {
             None
         };
         let chat_root_anchors = self.anchors.clone();
+        let transcript_pane_anchors = self.anchors.clone();
         col()
             .id(CHAT_DROP)
             .group(CHAT_DROP)
@@ -3134,7 +3123,33 @@ impl Workspace {
                 .absolute()
                 .inset_0(),
             )
-            .child(div().relative().flex_1().min_h_0().child(transcript).children(empty_dissolve).children(top_scroll_fade).children(bottom_composer_blur).children(prompt_rail).children(scroll_to_latest).children(find_bar).when_some(selection_ends, |s, (start, end)| {
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                transcript_pane_anchors
+                                    .borrow_mut()
+                                    .insert("transcript-pane", bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(transcript)
+                    .children(empty_dissolve)
+                    .children(top_scroll_fade)
+                    .children(bottom_composer_blur)
+                    .children(prompt_rail)
+                    .children(scroll_to_latest)
+                    .children(find_bar)
+                    .children(flight_overlay)
+                    .when_some(selection_ends, |s, (start, end)| {
                 // Below the selection's last line; above its first when the end is
                 // scrolled away; in the transcript's corner when both are.
                 let view = self.transcript.bounds();
@@ -3154,11 +3169,11 @@ impl Workspace {
                     )
                     .with_priority(1),
                 )
-            }))
+            }),
+            )
             .when_some(self.chat_plan_card(colors, thread, cx), |c, card| c.child(card))
             .when_some(self.next_steps_bar(colors, thread, cx), |c, bar| c.child(bar))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
-            .children(flight_overlay)
             .when(self.shooting_stars_on(), |c| {
                 c.child(super::stars::ShootingStarsField::new(colors))
             })
@@ -3181,6 +3196,48 @@ impl Workspace {
                     }),
             )
             .into_any_element()
+    }
+}
+
+fn resolve_prompt_flight(
+    slot: &mut Option<PromptFlight>,
+    thread: &Thread,
+    pending_checkpoint: bool,
+    now: Instant,
+    duration: Duration,
+) -> Option<PromptFlight> {
+    let flight = slot.as_mut()?;
+    if flight.thread_id != thread.id {
+        return None;
+    }
+    let block_ready = match flight.block_index {
+        Some(idx) => matches!(thread.blocks.get(idx), Some(Block::User(_))),
+        None => false,
+    };
+    let orphaned = (flight.block_index.is_some() && !block_ready)
+        || (flight.block_index.is_none() && !pending_checkpoint);
+    if orphaned {
+        *slot = None;
+        return None;
+    }
+    let elapsed = now.saturating_duration_since(flight.started_at);
+    if block_ready && elapsed >= duration {
+        flight.landed_at.get_or_insert(now);
+    }
+    let landed_elapsed = flight
+        .landed_at
+        .map(|at| now.saturating_duration_since(at));
+    let (_, _, active) = crate::motion::prompt_flight_sample(
+        elapsed,
+        duration,
+        landed_elapsed,
+        false,
+    );
+    if active {
+        Some(flight.clone())
+    } else {
+        *slot = None;
+        None
     }
 }
 
@@ -4019,6 +4076,86 @@ mod tests {
             "1 step · 12s"
         );
         assert_eq!(super::super::activity_cards::action_card_summary(&heavy_run, true, Some(5_000)), "Running · 5s");
+    }
+
+    #[test]
+    fn prompt_flight_clears_when_orphaned_and_lands_without_visible_row_visit() {
+        use std::time::{Duration, Instant};
+
+        let dur = Duration::from_millis(380);
+        let start = Instant::now();
+        let mut thread = super::Thread::new(7, 0);
+        thread.blocks.push(Block::Thought("working...".into()));
+
+        // Busy/queued send must never arm a flight unless steering directly.
+        assert!(super::super::should_arm_prompt_flight(false, false, false));
+        assert!(!super::super::should_arm_prompt_flight(true, false, false));
+        assert!(!super::super::should_arm_prompt_flight(true, true, false));
+        assert!(super::super::should_arm_prompt_flight(true, true, true));
+
+        // Flight with no pending checkpoint and no mounted User block clears immediately.
+        let mut orphan = Some(super::PromptFlight {
+            thread_id: 7,
+            text: "queued follow-up".into(),
+            started_at: start,
+            was_empty: false,
+            block_index: None,
+            landed_at: None,
+        });
+        assert!(super::resolve_prompt_flight(&mut orphan, &thread, false, start, dur).is_none());
+        assert!(orphan.is_none());
+
+        // Flight pointing at a non-User block (e.g. Thought took the slot) clears immediately.
+        let mut wrong_block = Some(super::PromptFlight {
+            thread_id: 7,
+            text: "queued follow-up".into(),
+            started_at: start,
+            was_empty: false,
+            block_index: Some(0),
+            landed_at: None,
+        });
+        assert!(super::resolve_prompt_flight(&mut wrong_block, &thread, false, start, dur).is_none());
+        assert!(wrong_block.is_none());
+
+        // Pending checkpoint keeps flight alive until the checkpoint resolves.
+        let mut pending = Some(super::PromptFlight {
+            thread_id: 7,
+            text: "checkpointed prompt".into(),
+            started_at: start,
+            was_empty: false,
+            block_index: None,
+            landed_at: None,
+        });
+        assert!(
+            super::resolve_prompt_flight(
+                &mut pending,
+                &thread,
+                true,
+                start + Duration::from_millis(120),
+                dur,
+            )
+            .is_some()
+        );
+
+        // Once Block::User is mounted, reaching flight duration stamps landed_at even if
+        // the row is scrolled out of the virtual list, and finishes after the 70ms handoff.
+        thread.blocks.push(Block::User(crate::model::Message::now("checkpointed prompt")));
+        pending.as_mut().unwrap().block_index = Some(1);
+        let at_land = start + dur;
+        let active = super::resolve_prompt_flight(&mut pending, &thread, false, at_land, dur)
+            .expect("handoff starts at flight completion");
+        assert_eq!(active.landed_at, Some(at_land));
+        assert!(
+            super::resolve_prompt_flight(
+                &mut pending,
+                &thread,
+                false,
+                at_land + Duration::from_millis(80),
+                dur,
+            )
+            .is_none()
+        );
+        assert!(pending.is_none());
     }
 
 }
