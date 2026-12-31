@@ -248,27 +248,9 @@ impl Workspace {
                 )
             })
         });
-        let Some((focus, head, mut target, preferred_x, selection_empty)) = plan else {
+        let Some((focus, head, target, preferred_x, _selection_empty)) = plan else {
             return;
         };
-
-        // The native input owns its first vertical move's preferred column.
-        // Sample it before a selection exists, then restore the caret and grow
-        // the selection through the exact one-row delta below.
-        if selection_empty && !picker_owns_arrows(&self.composer.read(cx).value(), head) {
-            let move_name = if down {
-                "input::MoveDown"
-            } else {
-                "input::MoveUp"
-            };
-            if let Ok(move_action) = cx.build_action(move_name, None) {
-                focus.dispatch_action(move_action.as_ref(), window, cx);
-                target = self.composer.read(cx).cursor();
-                self.composer.update(cx, |input, cx| {
-                    input.set_cursor_position(input.text().offset_to_position(head), window, cx);
-                });
-            }
-        }
         if target == head {
             return;
         }

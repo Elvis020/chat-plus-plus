@@ -937,7 +937,7 @@ fn footer_hints_track_focus_area(cx: &mut gpui::TestAppContext) {
         "install-update must stay to the right of status-keybind-hints"
     );
     assert!(
-        (install_bounds.right() - px(988.)).abs() <= px(1.),
+        (install_bounds.right() - px(991.)).abs() <= px(1.),
         "install-update must remain rightmost in status()"
     );
 

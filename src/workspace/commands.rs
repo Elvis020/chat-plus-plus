@@ -178,7 +178,7 @@ impl Workspace {
             .map(|s| colors.frosted(s, colors.popover_bg(), px(10.)))
             .border_1()
             .border_color(rgb(colors.popover_border))
-            .rounded(px(10.))
+            .rounded(px(colors.corner(10.)))
             .shadow_lg()
             .text_color(rgb(colors.text));
         let mut rows = col()
@@ -195,7 +195,7 @@ impl Workspace {
                     .flex_shrink_0()
                     .px_2()
                     .gap_3()
-                    .rounded(px(5.))
+                    .rounded(px(colors.corner(5.)))
                     .cursor_pointer()
                     .when(i == active, |row| row.bg(rgb(colors.selected)))
                     .hover(|row| row.bg(rgb(colors.popover_hover)))
@@ -240,8 +240,17 @@ impl Workspace {
             .capture_action(cx.listener(|s, _: &IndentInline, w, cx| s.accept_command(w, cx)))
             .capture_action(cx.listener(|s, _: &Escape, _, cx| {
                 s.commands_dismissed = true;
+                s.mention_dismissed = true;
                 cx.stop_propagation();
                 cx.notify();
+            }))
+            .capture_action(cx.listener(|s, _: &CancelVoice, _, cx| {
+                if !s.voice_shown() {
+                    s.commands_dismissed = true;
+                    s.mention_dismissed = true;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
             }))
             .child(
                 deferred(

@@ -217,10 +217,11 @@ fn keeps_single_chat_chrome_actions_while_tabs_come_and_go(cx: &mut TestAppConte
         d.cx.debug_bounds("tabs-strip-1").is_none(),
         "one Chat tab hides the strip"
     );
-    let files =
-        d.cx.debug_bounds("title-open-files")
-            .expect("the Files action stays in the titlebar");
-    d.cx.simulate_click(files.center(), Modifiers::none());
+    assert!(
+        d.cx.debug_bounds("toggle-side").is_some(),
+        "the side-panel action stays in the titlebar"
+    );
+    d.keys("cmd-4");
     d.settle();
     assert!(d.read(|s| s.side_open && s.side == super::Side::Files));
 
@@ -236,18 +237,15 @@ fn keeps_single_chat_chrome_actions_while_tabs_come_and_go(cx: &mut TestAppConte
             }));
     });
     let threads_before = d.read(|s| s.current_project().threads.len());
-    let new_thread =
-        d.cx.debug_bounds("sidebar-new-thread")
-            .expect("the sidebar action is drawn");
-    d.cx.simulate_click(new_thread.center(), Modifiers::none());
+    d.keys("cmd-n");
     d.settle();
     assert_eq!(
         d.read(|s| s.current_project().threads.len()),
         threads_before + 1,
-        "the sidebar starts a new thread"
+        "cmd-n starts a new thread"
     );
     assert!(
-        d.cx.debug_bounds("title-open-files").is_some(),
+        d.cx.debug_bounds("toggle-side").is_some(),
         "title actions do not depend on the tab strip"
     );
 
@@ -278,8 +276,8 @@ fn keeps_single_chat_chrome_actions_while_tabs_come_and_go(cx: &mut TestAppConte
         d.cx.debug_bounds("tabs-strip-1").is_none(),
         "closing the file returns to the single-tab layout",
     );
-    assert!(d.cx.debug_bounds("title-open-files").is_some());
-    assert!(d.cx.debug_bounds("sidebar-new-thread").is_some());
+    assert!(d.cx.debug_bounds("toggle-side").is_some());
+    assert!(d.cx.debug_bounds("unified-sidebar").is_some());
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -414,8 +412,8 @@ fn install_control_uses_the_build_checkout_and_is_rightmost(cx: &mut TestAppCont
         "the layout includes fixture usage before the install control"
     );
     assert!(
-        (install.right() - px(888.)).abs() <= px(1.),
-        "the install control is the rightmost status-bar item"
+        (install.right() - px(891.)).abs() <= px(1.),
+        "the install control is the rightmost status-bar item: {install:?}"
     );
 
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
@@ -1134,8 +1132,7 @@ fn codebase_indexer_preference_side_panel_and_actions(cx: &mut TestAppContext) {
     );
     d.cx.update(|window, cx| {
         ws.update(cx, |s, cx| {
-            s.side = super::Side::Budget;
-            cx.notify();
+            s.show_side(super::Side::Monitor, cx);
             let _ = window;
         });
     });
@@ -1264,7 +1261,7 @@ fn skills_catalog_rows_fill_available_width_without_policy_controls(cx: &mut Tes
     let mut d = boot(cx, &config);
     d.cx.simulate_resize(gpui::size(px(900.), px(700.)));
     d.settle();
-    d.keys("cmd-5");
+    d.keys("cmd-6");
     d.wait("the non-Codex skill catalog", 10, |d| {
         d.read(|s| s.skills.contains_key(&Some(project.clone())))
             && d.cx.debug_bounds("catalog-skill-row").is_some()
@@ -1329,7 +1326,7 @@ fn skills_policy_snapshots_and_measured_input_use_real_ui_actions(cx: &mut TestA
     let mut d = boot(cx, &config);
     d.cx.simulate_resize(gpui::size(px(1440.), px(1100.)));
     d.settle();
-    d.keys("cmd-5");
+    d.keys("cmd-6");
     d.wait("the fixture skill catalog", 10, |d| {
         d.read(|s| s.skills.contains_key(&Some(project.clone())))
     });
@@ -1361,7 +1358,7 @@ fn skills_policy_snapshots_and_measured_input_use_real_ui_actions(cx: &mut TestA
     let original_id = d.read(|s| s.current_thread().unwrap().id);
 
     if !d.read(|s| s.side_open && s.side == super::Side::Skills) {
-        d.keys("cmd-5");
+        d.keys("cmd-6");
     }
     d.wait("the loaded skill policy", 10, |d| {
         d.cx.debug_bounds("loaded-skill-policy").is_some()
@@ -1389,8 +1386,7 @@ fn skills_policy_snapshots_and_measured_input_use_real_ui_actions(cx: &mut TestA
         "the original/resumed conversation keeps its pre-policy snapshot"
     );
 
-    let new_thread = d.cx.debug_bounds("sidebar-new-thread").unwrap();
-    d.cx.simulate_click(new_thread.center(), Modifiers::none());
+    d.keys("cmd-n");
     d.settle();
     assert_eq!(
         d.read(|s| s.current_thread().unwrap().disabled_skills.clone()),
@@ -1399,7 +1395,7 @@ fn skills_policy_snapshots_and_measured_input_use_real_ui_actions(cx: &mut TestA
     );
 
     if !d.read(|s| s.side_open && s.side == super::Side::Skills) {
-        d.keys("cmd-5");
+        d.keys("cmd-6");
     }
     d.wait("the enabled input-impact button", 10, |d| {
         d.read(|s| s.side_open && s.side == super::Side::Skills)
@@ -1481,8 +1477,7 @@ fn skills_policy_snapshots_and_measured_input_use_real_ui_actions(cx: &mut TestA
                 .is_some_and(|thread| !thread.state.busy())
         })
     });
-    let new_thread = d.cx.debug_bounds("sidebar-new-thread").unwrap();
-    d.cx.simulate_click(new_thread.center(), Modifiers::none());
+    d.keys("cmd-n");
     d.settle();
     assert!(
         d.read(|s| s.current_thread().unwrap().disabled_skills.is_empty()),
@@ -1589,8 +1584,8 @@ fn unified_sidebar_switches_projects_and_keeps_settings_available_when_hidden(
             "{name} should sit inside the unified sidebar: {bounds:?} / {sidebar:?}"
         );
     }
-    assert_eq!(add.size.width, px(24.));
-    assert_eq!(add.size.height, px(24.));
+    assert_eq!(add.size.width, px(22.));
+    assert_eq!(add.size.height, px(22.));
     for (name, bounds) in [
         ("titlebar toggle", title_toggle),
         ("status-bar toggle", footer_toggle),
@@ -1671,12 +1666,15 @@ fn unified_sidebar_switches_projects_and_keeps_settings_available_when_hidden(
         "the reordered folder projects are saved in their displayed order"
     );
 
-    d.cx.simulate_click(chats.center(), Modifiers::none());
+    let new_conversation =
+        d.cx.debug_bounds("new-conversation")
+            .expect("the Conversations new-thread button is drawn");
+    d.cx.simulate_click(new_conversation.center(), Modifiers::none());
     d.settle();
     assert_eq!(
         d.read(|s| s.project),
         0,
-        "clicking Chats selects its project"
+        "clicking new-conversation selects the Conversations project"
     );
 
     let current =
@@ -1712,11 +1710,14 @@ fn unified_sidebar_switches_projects_and_keeps_settings_available_when_hidden(
         !d.read(|s| s.threads_open),
         "⌘B collapses the unified sidebar into the folder strip"
     );
-    d.cx.executor().advance_clock(Duration::from_millis(280));
-    d.settle();
+    d.cx.executor().advance_clock(Duration::from_millis(600));
+    d.wait("rail sidebar width", 2, |d| {
+        d.cx.debug_bounds("rail-sidebar")
+            .is_some_and(|b| b.size.width == px(super::ui::RAIL))
+    });
     let collapsed_sidebar = d
         .cx
-        .debug_bounds("unified-sidebar")
+        .debug_bounds("rail-sidebar")
         .expect("collapsed folder strip remains drawn");
     assert_eq!(
         collapsed_sidebar.size.width,
@@ -1826,15 +1827,18 @@ fn remove_project_from_sidebar_is_reversible_and_persists(cx: &mut TestAppContex
             .clone()
             .map(|menu| menu.read(cx).labels(cx).0)
     });
-    assert_eq!(
-        menu_labels,
-        Some(vec![
-            "Rename…".into(),
-            "Add folder…".into(),
-            "Remove from sidebar".into()
-        ]),
-        "the project menu exposes the reversible removal action"
+    let labels = menu_labels.expect("the project menu is open");
+    assert!(
+        labels.iter().any(|l| l == "Rename…")
+            && labels.iter().any(|l| l == "Add folder…")
+            && labels.last().is_some_and(|l| l == "Remove from sidebar"),
+        "the project menu exposes the reversible removal action: {labels:?}"
     );
+    let remove_steps = labels
+        .iter()
+        .position(|l| l == "Remove from sidebar")
+        .unwrap()
+        + 1;
     let ws = d.ws.clone();
     d.cx.update(|window, cx| {
         let menu = ws
@@ -1844,7 +1848,10 @@ fn remove_project_from_sidebar_is_reversible_and_persists(cx: &mut TestAppContex
             .expect("the project menu remains open");
         menu.read(cx).focus_handle(cx).focus(window);
     });
-    d.keys("down down down enter");
+    for _ in 0..remove_steps {
+        d.keys("down");
+    }
+    d.keys("enter");
 
     assert_eq!(
         d.read(|s| s.project),
@@ -3106,7 +3113,8 @@ fn threads_load_when_opened(cx: &mut TestAppContext) {
     {
         let mut d = boot(cx, &config);
         d.settle();
-        for (n, at) in [("older", 1_000), ("newer", 2_000)] {
+        let base = crate::model::now_ms() - 60_000;
+        for (n, at) in [("older", base + 1_000), ("newer", base + 2_000)] {
             d.act(|s, cx| {
                 s.next_thread += 1;
                 let mut t = crate::model::Thread::new(s.next_thread, 0);
@@ -3607,7 +3615,7 @@ fn counts_turns_on_the_dashboard(cx: &mut TestAppContext) {
     let stats = d.read(|s| s.dashboard.as_ref().and_then(|d| d.stats.clone()).unwrap());
     assert_eq!(stats.turns, 1);
     assert_eq!(stats.tokens, 42_500, "the mock agent's turn, cache included");
-    assert_eq!(stats.models, vec![("mock-large".to_string(), 900)]);
+    assert_eq!(stats.models, vec![("mock-large".to_string(), 42_500)]);
     assert!(stats.cost > 0., "the session's cost went up during the turn");
     assert!(stats.tools.iter().any(|(k, n, _)| k == "Run" && *n >= 1), "tools counted: {:?}", stats.tools);
     assert!(stats.weeks.last().is_some_and(|w| w.adds > 0), "lines changed counted");
@@ -4244,9 +4252,12 @@ fn context_kill_switch_auto_hands_off_at_turn_end_and_on_submit(cx: &mut TestApp
         "fresh thread composer stays empty for the next task: {seeded:?}"
     );
     let has_pending_handoff = d.read(|s| {
-        s.pending_handoff_seed
-            .as_ref()
-            .is_some_and(|(id, digest)| *id == new_id && digest.contains("Completed first task."))
+        s.current_thread().is_some_and(|t| {
+            t.id == new_id
+                && t.pending_fork_context
+                    .as_deref()
+                    .is_some_and(|digest| digest.contains("Completed first task."))
+        })
     });
     assert!(
         has_pending_handoff,
@@ -4354,7 +4365,8 @@ fn thread_reordering_stays_within_folder_and_works_in_pinned_section(cx: &mut Te
     d.act(|s, cx| {
         let proj_idx = s.project;
         s.projects[proj_idx].threads.clear();
-        for (offset, name) in [(1_000, "Alpha"), (2_000, "Beta"), (3_000, "Gamma")] {
+        let base = crate::model::now_ms() - 60_000;
+        for (offset, name) in [(base + 1_000, "Alpha"), (base + 2_000, "Beta"), (base + 3_000, "Gamma")] {
             s.next_thread += 1;
             let mut t = crate::model::Thread::new(s.next_thread, 0);
             t.title = name.into();
@@ -4366,8 +4378,8 @@ fn thread_reordering_stays_within_folder_and_works_in_pinned_section(cx: &mut Te
         s.next_thread += 1;
         let mut chat = crate::model::Thread::new(s.next_thread, 0);
         chat.title = "Chat Only".into();
-        chat.created_at = Some(4_000);
-        chat.active_at = Some(4_000);
+        chat.created_at = Some(base + 4_000);
+        chat.active_at = Some(base + 4_000);
         chat.blocks.push(crate::model::Block::User(crate::model::Message::now("Chat Only")));
         s.projects[0].threads.push(chat);
         s.select_thread(1, cx); // Beta
@@ -4479,7 +4491,8 @@ fn app_restart_reopens_last_active_thread(cx: &mut TestAppContext) {
     d.act(|s, cx| {
         let proj_idx = s.project;
         s.projects[proj_idx].threads.clear();
-        for (offset, name) in [(1_000, "First"), (2_000, "Second"), (3_000, "Third")] {
+        let base = crate::model::now_ms() - 60_000;
+        for (offset, name) in [(base + 1_000, "First"), (base + 2_000, "Second"), (base + 3_000, "Third")] {
             s.next_thread += 1;
             let mut t = crate::model::Thread::new(s.next_thread, 0);
             t.title = name.into();

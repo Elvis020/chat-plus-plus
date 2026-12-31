@@ -2328,6 +2328,8 @@ impl Workspace {
             .iter()
             .position(|thread| {
                 thread.is_blank()
+                    && !thread.state.busy()
+                    && !self.pending_checkpoints.contains_key(&thread.id)
                     && thread.agent == agent
                     && thread.disabled_skills == disabled_skills
                     && self.pending_draft_owner != Some(thread.id)
@@ -2342,6 +2344,8 @@ impl Workspace {
             .or_else(|| {
                 self.projects[project].threads.iter().position(|thread| {
                     thread.is_blank()
+                        && !thread.state.busy()
+                        && !self.pending_checkpoints.contains_key(&thread.id)
                         && thread.disabled_skills == disabled_skills
                         && self.pending_draft_owner != Some(thread.id)
                         && self.drafts.get(&thread.id).is_none_or(|draft| {

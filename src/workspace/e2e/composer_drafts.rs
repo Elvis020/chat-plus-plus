@@ -227,7 +227,19 @@ fn consecutive_same_frame_submits_clear_each_owning_draft(cx: &mut TestAppContex
             (a, b)
         })
     });
-    d.settle();
+    d.wait("both same-frame submits land", 5, |d| {
+        d.read(|s| {
+            let has = |id: usize, needle: &str| {
+                s.current_project().threads.iter().any(|thread| {
+                    thread.id == id
+                        && thread.blocks.iter().any(|block| {
+                            matches!(block, Block::User(message) if message.text.contains(needle))
+                        })
+                })
+            };
+            has(a, "send A") && has(b, "send B")
+        })
+    });
 
     let sent = d.read(|s| {
         s.current_project()

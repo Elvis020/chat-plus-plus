@@ -1378,7 +1378,10 @@ impl Thread {
             || self.switch.is_some()
             || (!self.ready
                 && (self.pending_brief().is_some()
-                    || (self.blocks.is_empty() && !self.queued.is_empty())))
+                    || self
+                        .queued
+                        .front()
+                        .is_some_and(|m| m.prompt.starts_with("<handoff>"))))
         {
             return;
         }
@@ -2433,15 +2436,17 @@ fn summarize_turn_blocks(blocks: &[Block]) -> (String, usize) {
     let primary = tools
         .iter()
         .copied()
-        .max_by_key(|t| {
+        .enumerate()
+        .max_by_key(|(i, t)| {
             let diff_bytes: usize = t
                 .diffs
                 .iter()
                 .map(|d| d.old.as_deref().map_or(d.new.len(), |old| changed_diff_bytes(old, &d.new)))
                 .sum();
             let weight = t.output.len() + diff_bytes + t.title.len();
-            (weight, tool_file_name(t).is_some())
+            (weight, tool_file_name(t).is_some(), std::cmp::Reverse(*i))
         })
+        .map(|(_, t)| t)
         .unwrap_or(tools[0]);
     let verb = tool_verb(primary);
     let target = tool_target(primary, verb);
@@ -5527,7 +5532,7 @@ mod tests {
         assert_eq!(a.top_spikes[0].summary, "read_file plugin.json +1");
         assert_eq!(a.top_spikes[1].turn, 2);
         assert_eq!(a.top_spikes[1].tokens, 11_400);
-        assert_eq!(a.top_spikes[1].summary, "2 tools · read_file · app.js");
+        assert_eq!(a.top_spikes[1].summary, "2 tools · edit_file · app.js");
     }
 
     #[test]

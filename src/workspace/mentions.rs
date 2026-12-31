@@ -1062,7 +1062,7 @@ impl Workspace {
                     .flex_shrink_0()
                     .px_2()
                     .gap_2()
-                    .rounded(px(5.))
+                    .rounded(px(colors.corner(5.)))
                     .cursor_pointer()
                     .when(i == active, |r| r.bg(rgb(colors.selected)))
                     .hover(|r| r.bg(rgb(colors.popover_hover)))
@@ -1103,7 +1103,7 @@ impl Workspace {
             .map(|s| colors.frosted(s, colors.popover_bg(), px(10.)))
             .border_1()
             .border_color(rgb(colors.popover_border))
-            .rounded(px(10.))
+            .rounded(px(colors.corner(10.)))
             .shadow_lg()
             .text_color(rgb(colors.text))
             .child(rows);
@@ -1149,8 +1149,17 @@ impl Workspace {
             }))
             .capture_action(cx.listener(|s, _: &Escape, _, cx| {
                 s.mention_dismissed = true;
+                s.commands_dismissed = true;
                 cx.stop_propagation();
                 cx.notify();
+            }))
+            .capture_action(cx.listener(|s, _: &CancelVoice, _, cx| {
+                if !s.voice_shown() {
+                    s.mention_dismissed = true;
+                    s.commands_dismissed = true;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
             }))
             .child(
                 deferred(div().absolute().bottom_full().left_0().ml_2().mb_2().w_full().max_w(px(520.)).child(menu)).with_priority(1),

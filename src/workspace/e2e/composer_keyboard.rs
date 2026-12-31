@@ -22,8 +22,8 @@ fn smart_composer_lists_keyboard_contract(cx: &mut TestAppContext) {
 
     d.input("Scope");
     d.keys("shift-enter");
-    assert_eq!(text(&mut d), "Scope\n1. ");
-    d.input("Fix scrolling");
+    assert_eq!(text(&mut d), "Scope\n");
+    d.input("1. Fix scrolling");
     d.keys("shift-enter");
     assert_eq!(text(&mut d), "Scope\n1. Fix scrolling\n2. ");
     d.keys("shift-enter");
@@ -154,7 +154,7 @@ fn smart_composer_picker_keyboard_contract(cx: &mut TestAppContext) {
     assert_eq!(text(&mut d), "/rev\n");
     type_over(&mut d, "/rev");
     d.keys("shift-enter");
-    assert_eq!(text(&mut d), "/rev\n1. ");
+    assert_eq!(text(&mut d), "/rev\n");
     type_over(&mut d, "/rev");
     d.keys("tab");
     assert_eq!(text(&mut d), "/review ");

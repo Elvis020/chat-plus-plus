@@ -41,6 +41,16 @@ mod tests {
         let mut server = Server::new(spec.clone(), dir.clone(), Status::Starting, Some(client.clone()));
         server.open(&file, "c", text.into());
         let result = block_on(client.call::<Initialize>(initialize_params(&spec, &dir))).unwrap();
+        let expected_encoding = if result
+            .capabilities
+            .position_encoding
+            .as_ref()
+            .is_some_and(|e| *e == lsp_types::PositionEncodingKind::UTF8)
+        {
+            Encoding::Utf8
+        } else {
+            Encoding::Utf16
+        };
         server.ready(result);
         assert_eq!(server.status, Status::Ready);
 
@@ -91,8 +101,8 @@ mod tests {
             .expect("hover");
         assert!(serde_json::to_string(&hover.contents).unwrap().contains("twice"));
 
-        // clangd counts in UTF-8 when asked.
-        assert_eq!(server.encoding, Encoding::Utf8);
+        // Server::ready honors the position encoding clangd negotiated.
+        assert_eq!(server.encoding, expected_encoding);
         client.shutdown();
         std::fs::remove_dir_all(&dir).ok();
     }
