@@ -190,12 +190,21 @@ struct WorktreeRaceState {
     origin_thread_id: usize,
     root: PathBuf,
     goal: String,
+    divergent_ui: bool,
     thread_a_id: usize,
     thread_b_id: usize,
     wt_a: PathBuf,
     wt_b: PathBuf,
     done_a: bool,
     done_b: bool,
+}
+
+struct DagFanoutState {
+    project: usize,
+    origin_thread_id: usize,
+    root: PathBuf,
+    run: crate::pstack::PStackRun,
+    slots: Vec<(usize, PathBuf, bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -888,6 +897,12 @@ pub struct Workspace {
     pending_race: Option<WorktreeRaceState>,
     /// Active 3-axis parallel cold review fan-out state.
     pending_parallel_review: Option<ParallelReviewState>,
+    /// In-turn Tabu execution-graph circuit breakers keyed by `thread.id`.
+    turn_guards: HashMap<usize, crate::turn_guard::TurnGraphGuard>,
+    /// Autonomous `PStackRun` state machines keyed by `thread.id`.
+    active_pstack: HashMap<usize, crate::pstack::PStackRun>,
+    /// Active parallel multi-worktree `@DAG` component fan-outs keyed by `origin_thread_id`.
+    pending_dag_fanout: HashMap<usize, DagFanoutState>,
     /// Cached 7-day effectiveness telemetry per project root so `render()` never blocks on SQLite.
     effectiveness_cache: HashMap<String, crate::store::EffectivenessSummary>,
     /// Cached per-project adaptive policy state for the Context panel.
@@ -1401,6 +1416,9 @@ impl Workspace {
             pending_surgeon: HashMap::new(),
             pending_race: None,
             pending_parallel_review: None,
+            turn_guards: HashMap::new(),
+            active_pstack: HashMap::new(),
+            pending_dag_fanout: HashMap::new(),
             effectiveness_cache: HashMap::new(),
             policy_cache: HashMap::new(),
             ace_bullets_cache: HashMap::new(),
@@ -5061,17 +5079,40 @@ impl Workspace {
                 });
             }
         }
-        let subagent_to_tail = tool_event_id.and_then(|tool_call_id| {
+        let subagent_to_tail = tool_event_id.as_ref().and_then(|tool_call_id| {
             let turn_start = thread.active_turn_start().unwrap_or(0);
             thread.blocks[turn_start..]
                 .iter()
                 .rev()
                 .find_map(|b| match b {
-                    Block::Tool(t) if t.id == tool_call_id => t
+                    Block::Tool(t) if &t.id == tool_call_id => t
                         .subagent
                         .as_ref()
                         .and_then(|m| m.agent_id.clone())
                         .map(|agent_id| (tool_call_id.clone(), agent_id)),
+                    _ => None,
+                })
+        });
+        let guard_sample = tool_event_id.as_ref().and_then(|tool_call_id| {
+            let turn_start = thread.active_turn_start().unwrap_or(0);
+            thread.blocks[turn_start..]
+                .iter()
+                .rev()
+                .find_map(|b| match b {
+                    Block::Tool(t)
+                        if &t.id == tool_call_id
+                            && matches!(
+                                t.status,
+                                crate::agent::Status::Done | crate::agent::Status::Failed
+                            ) =>
+                    {
+                        let primary = t
+                            .locations
+                            .first()
+                            .or_else(|| t.diffs.first().map(|d| &d.path))
+                            .map(|p| p.to_string_lossy().into_owned());
+                        Some((t.kind, t.status, t.title.clone(), primary))
+                    }
                     _ => None,
                 })
         });
@@ -5087,6 +5128,12 @@ impl Workspace {
         let started_busy = !was_busy && thread.state.busy();
         // A turn that finishes out of sight waits to be read.
         let ended = was_busy && matches!(thread.state, ThreadState::Done | ThreadState::Failed);
+        let ended_cancelled = was_busy
+            && thread.state == ThreadState::Idle
+            && thread
+                .turn_history
+                .last()
+                .is_some_and(|r| r.stop == "cancelled");
         if ended && !seen {
             thread.unread = true;
         }
@@ -5117,7 +5164,32 @@ impl Workspace {
             self.maybe_tail_subagent(id, tool_call_id, agent_id, cx);
         }
         if started_busy {
+            self.turn_guards.remove(&id);
             self.auto_pin_active_thread(id);
+        }
+        if let Some((kind, status, title, primary)) = guard_sample {
+            let verdict = self
+                .turn_guards
+                .entry(id)
+                .or_default()
+                .observe_tool(kind, status, &title, primary.as_deref());
+            if let crate::turn_guard::GuardVerdict::TripCircuitBreaker {
+                reason,
+                target,
+                hint,
+            } = verdict
+                && let Some(t) = self
+                    .projects
+                    .iter_mut()
+                    .flat_map(|p| &mut p.threads)
+                    .find(|t| t.id == id)
+            {
+                let msg = format!("@GUARD {reason} {target} -> {hint}");
+                if !t.blocks.iter().rev().take(6).any(|b| matches!(b, Block::Notice(n) if n == &msg)) {
+                    t.blocks.push(Block::Notice(msg));
+                    t.invalidate_transcript();
+                }
+            }
         }
         if ended {
             self.mission_turn_ended(cx);
@@ -5128,6 +5200,44 @@ impl Workspace {
         if grok_turn_end && self.grok_usage.webview.is_some() {
             self.refresh_grok_usage(false, cx);
         }
+        let mut bandit_deferred_to_git = false;
+        let ended_policy_ctx: Option<(String, i64, f64, u64)> = if ended || ended_cancelled {
+            let project_root = self
+                .projects
+                .iter()
+                .find(|p| p.threads.iter().any(|t| t.id == id))
+                .and_then(|p| p.path.as_deref())
+                .map(|p| p.to_string_lossy().into_owned());
+            if let (Some(store), Some(root_key)) = (&self.store, project_root.as_deref()) {
+                let policy_state = store.load_project_policy(root_key);
+                let mut ctx_out = None;
+                if let Some(thread) = self
+                    .projects
+                    .iter_mut()
+                    .flat_map(|p| &mut p.threads)
+                    .find(|t| t.id == id)
+                    && let Some(rec) = thread.turn_history.last_mut()
+                {
+                    rec.policy_version = Some(policy_state.active_version.clone());
+                    if let Some(fin) = thread.finished.last_mut() {
+                        fin.policy_version = Some(policy_state.active_version.clone());
+                    }
+                    if let Some(score) = rec.outcome_score {
+                        let eff_tokens = crate::self_tuning::effective_compute_tokens(
+                            rec.tokens.input,
+                            rec.tokens.output,
+                            rec.tokens.cache_read,
+                        );
+                        ctx_out = Some((root_key.to_string(), rec.started_at, score, eff_tokens));
+                    }
+                }
+                ctx_out
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some(turn_block) = finished_turn_block {
             let turn_meta = self
                 .projects
@@ -5155,6 +5265,8 @@ impl Workspace {
                     .find(|p| p.threads.iter().any(|t| t.id == id))
                     .and_then(|p| resolve_active_roots(p.roots(), Some(&worktrees)).into_iter().next())
             {
+                let deferred_bandit = ended_policy_ctx.clone();
+                bandit_deferred_to_git = deferred_bandit.is_some();
                 cx.spawn(async move |this, cx| {
                     let computed = cx
                         .background_executor()
@@ -5177,6 +5289,19 @@ impl Workspace {
                         })
                         .await;
                     let Some((pre_sha, post_sha, files)) = computed else {
+                        if let Some((root_key, _, score, eff_tokens)) = deferred_bandit {
+                            let _ = this.update(cx, |s, _| {
+                                if let Some(store) = &s.store {
+                                    let _ = crate::self_tuning::observe_turn_and_maybe_step(
+                                        store,
+                                        &root_key,
+                                        score,
+                                        eff_tokens,
+                                        crate::model::now_ms(),
+                                    );
+                                }
+                            });
+                        }
                         return;
                     };
                     let _ = this.update(cx, |s, cx| {
@@ -5230,7 +5355,22 @@ impl Workspace {
                         }
                         s.invalidate_effectiveness_cache(cx);
                         if let Some(touched) = verify_files {
-                            s.run_shadow_verifier_for_thread(id, touched, cx);
+                            let settle_ctx = deferred_bandit
+                                .as_ref()
+                                .map(|(rk, st, _, eff)| (rk.clone(), *st, *eff));
+                            s.run_shadow_verifier_for_thread_with_settle(
+                                id, touched, settle_ctx, cx,
+                            );
+                        } else if let (Some(store), Some((root_key, _, score, eff_tokens))) =
+                            (&s.store, deferred_bandit)
+                        {
+                            let _ = crate::self_tuning::observe_turn_and_maybe_step(
+                                store,
+                                &root_key,
+                                score,
+                                eff_tokens,
+                                crate::model::now_ms(),
+                            );
                         }
                     });
                 })
@@ -5267,90 +5407,76 @@ impl Workspace {
             })
         {
             self.advance_switch(project, index, cx);
-        } else if ended {
-            let mut turn_feedback: Option<(String, f64, u64)> = None;
-            let project_root = self
-                .projects
-                .iter()
-                .find(|p| p.threads.iter().any(|t| t.id == id))
-                .and_then(|p| p.path.as_deref())
-                .map(|p| p.to_string_lossy().into_owned());
-            if let (Some(store), Some(root_key)) = (&self.store, project_root.as_deref()) {
-                let policy_state = store.load_project_policy(root_key);
-                if let Some(thread) = self
-                    .projects
-                    .iter_mut()
-                    .flat_map(|p| &mut p.threads)
-                    .find(|t| t.id == id)
-                {
-                    if let Some(rec) = thread.turn_history.last_mut() {
-                        rec.policy_version = Some(policy_state.active_version.clone());
-                        if let Some(fin) = thread.finished.last_mut() {
-                            fin.policy_version = Some(policy_state.active_version.clone());
-                        }
-                        if let Some(score) = rec.outcome_score {
-                            turn_feedback = Some((
-                                root_key.to_string(),
-                                score,
-                                rec.tokens.input,
-                            ));
-                        }
-                    }
-                }
-            }
-            if let (Some(store), Some((root_key, score, uncached_input))) =
-                (&self.store, &turn_feedback)
+        } else if ended || ended_cancelled {
+            if !bandit_deferred_to_git
+                && let (Some(store), Some((root_key, _, score, eff_tokens))) =
+                    (&self.store, &ended_policy_ctx)
             {
                 let _ = crate::self_tuning::observe_turn_and_maybe_step(
                     store,
                     root_key,
                     *score,
-                    *uncached_input,
+                    *eff_tokens,
                     crate::model::now_ms(),
                 );
             }
-            if let Some(metrics) = self
-                .projects
-                .iter()
-                .flat_map(|p| &p.threads)
-                .find(|t| t.id == id)
-                .and_then(monitor_view::latest_turn_metrics)
-            {
-                let _ = crate::trace_learning::record_turn(&metrics);
-                if let (Some(store), Some((root_key, score, _))) = (&self.store, &turn_feedback) {
-                    let now = crate::model::now_ms();
-                    let _ = crate::ace_memory::reflect_high_signal_turn(
-                        store,
-                        std::path::Path::new(root_key),
-                        &metrics,
-                        *score,
-                        now,
-                    );
-                    if let Some(turn_blocks) = self
-                        .projects
-                        .iter()
-                        .flat_map(|p| &p.threads)
-                        .find(|t| t.id == id)
-                        .and_then(|t| {
-                            let start = t
-                                .blocks
-                                .iter()
-                                .rposition(|b| matches!(b, crate::model::Block::User(_)))
-                                .unwrap_or(0);
-                            t.blocks.get(start..)
-                        })
+            if ended {
+                if let Some(metrics) = self
+                    .projects
+                    .iter()
+                    .flat_map(|p| &p.threads)
+                    .find(|t| t.id == id)
+                    .and_then(monitor_view::latest_turn_metrics)
+                {
+                    let _ = crate::trace_learning::record_turn(&metrics);
+                    if let (Some(store), Some((root_key, _, score, _))) =
+                        (&self.store, &ended_policy_ctx)
                     {
-                        let _ = crate::ace_memory::record_turn_fixes(
+                        let now = crate::model::now_ms();
+                        let _ = crate::ace_memory::reflect_high_signal_turn(
                             store,
                             std::path::Path::new(root_key),
-                            turn_blocks,
+                            &metrics,
+                            *score,
                             now,
                         );
+                        if let Some(turn_blocks) = self
+                            .projects
+                            .iter()
+                            .flat_map(|p| &p.threads)
+                            .find(|t| t.id == id)
+                            .and_then(|t| {
+                                let start = t
+                                    .blocks
+                                    .iter()
+                                    .rposition(|b| matches!(b, crate::model::Block::User(_)))
+                                    .unwrap_or(0);
+                                t.blocks.get(start..)
+                            })
+                        {
+                            let _ = crate::ace_memory::record_turn_fixes(
+                                store,
+                                std::path::Path::new(root_key),
+                                turn_blocks,
+                                now,
+                            );
+                            for delta in crate::rule_engine::distill_fix_deltas_from_turn(
+                                std::path::Path::new(root_key),
+                                turn_blocks,
+                            ) {
+                                crate::rule_engine::record_fix_delta(
+                                    store,
+                                    std::path::Path::new(root_key),
+                                    delta,
+                                );
+                            }
+                        }
+                        self.refresh_self_improvement_cache(root_key);
                     }
-                    self.refresh_self_improvement_cache(root_key);
                 }
+                self.maybe_auto_handoff(id, cx);
             }
-            self.maybe_auto_handoff(id, cx);
+            self.turn_guards.remove(&id);
         }
         if self.pending_roots_reconnect.contains(&id)
             && let Some((project, index)) = self.projects.iter().enumerate().find_map(|(p, project)| {
@@ -6555,6 +6681,16 @@ impl Workspace {
         });
 
         if let Some(note_root) = root.clone() {
+            if let Some(store) = &self.store {
+                let root_key = note_root.to_string_lossy().into_owned();
+                let _ = crate::self_tuning::observe_turn_and_maybe_step(
+                    store,
+                    &root_key,
+                    -0.85,
+                    0,
+                    crate::model::now_ms(),
+                );
+            }
             let trimmed_prompt = prompt_text.trim();
             let note_raw = if !trimmed_prompt.is_empty() && !reverted_files.is_empty() {
                 format!(
@@ -7007,6 +7143,43 @@ impl Workspace {
             return;
         }
         if !steer_now
+            && let Some(objective) = trimmed_cmd
+                .strip_prefix("/pstack-auto ")
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+        {
+            let objective = objective.to_string();
+            let thread_id = thread.id;
+            let mut run = crate::pstack::PStackRun::new(2);
+            run.plan = Some(crate::pstack::PlanSpec {
+                objective: objective.clone(),
+                target_files: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                verification_cmd: None,
+            });
+            let root = resolve_active_roots(self.current_project().roots(), Some(&thread.worktrees))
+                .into_iter()
+                .next();
+            let prompt = run
+                .next_prompt(root.as_deref(), None)
+                .unwrap_or_else(|| objective.clone());
+            self.active_pstack.insert(thread_id, run);
+            self.clear_composer_after_command(window, cx);
+            self.send_prompt_on_thread(project, index, format!("P-Stack Plan: {objective}"), prompt, cx);
+            return;
+        }
+        if !steer_now
+            && let Some(goal) = trimmed_cmd
+                .strip_prefix("/diverge ")
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+        {
+            let goal = goal.to_string();
+            self.clear_composer_after_command(window, cx);
+            self.start_worktree_race_with_mode(goal, true, cx);
+            return;
+        }
+        if !steer_now
             && let Some(goal) = trimmed_cmd
                 .strip_prefix("/race ")
                 .map(str::trim)
@@ -7024,17 +7197,55 @@ impl Workspace {
                 if thread.blocks.is_empty() || thread.unloaded || !thread.can_hand_off() {
                     return None;
                 }
-                let (used, win_size, limit) = thread.context_handoff_limit(token_cap)?;
-                (used >= limit).then(|| {
-                    (
+                let dead = crate::context_gc::analyze_dead_context(thread);
+                let last_activity = thread.active_at.or(thread.turn_history.last().map(|r| r.ended_at));
+                let ttl_cliff = crate::context_gc::should_fold_on_ttl_cliff(
+                    last_activity,
+                    crate::model::now_ms(),
+                    dead.dead_tokens,
+                );
+                let limit_hit = thread
+                    .context_handoff_limit(token_cap)
+                    .map(|(used, win_size, limit)| (used >= limit, used, win_size));
+                if let Some((true, used, win_size)) = limit_hit {
+                    return Some((
                         self.build_handoff_digest(thread),
                         used,
                         win_size,
                         thread.agent,
                         thread.disabled_skills.clone(),
                         thread.current_picks(),
+                    ));
+                }
+                if ttl_cliff {
+                    let root = resolve_active_roots(
+                        self.current_project().roots(),
+                        Some(&thread.worktrees),
                     )
-                })
+                    .into_iter()
+                    .next();
+                    let lsp_errors = root
+                        .as_deref()
+                        .map(|r| self.servers.error_lines_for_root(r))
+                        .unwrap_or_default();
+                    let shadow = self.shadow_results.get(&thread.id);
+                    let sbr = crate::context_gc::build_sbr_handoff(
+                        thread,
+                        root.as_deref(),
+                        &lsp_errors,
+                        shadow,
+                    );
+                    let (used, win_size) = thread.usage.unwrap_or((dead.total_estimated_tokens, 0));
+                    return Some((
+                        sbr,
+                        used,
+                        win_size,
+                        thread.agent,
+                        thread.disabled_skills.clone(),
+                        thread.current_picks(),
+                    ));
+                }
+                None
             })
             .flatten();
         let (project, index, text) =
@@ -7265,6 +7476,16 @@ impl Workspace {
         touched_files: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.run_shadow_verifier_for_thread_with_settle(thread_id, touched_files, None, cx);
+    }
+
+    fn run_shadow_verifier_for_thread_with_settle(
+        &mut self,
+        thread_id: usize,
+        touched_files: Vec<PathBuf>,
+        bandit_settle: Option<(String, i64, u64)>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(root) = self
             .projects
             .iter()
@@ -7275,6 +7496,15 @@ impl Workspace {
                     .and_then(|t| resolve_active_roots(p.roots(), Some(&t.worktrees)).into_iter().next())
             })
         else {
+            if let (Some(store), Some((root_key, _, eff_tokens))) = (&self.store, bandit_settle) {
+                let _ = crate::self_tuning::observe_turn_and_maybe_step(
+                    store,
+                    &root_key,
+                    0.5,
+                    eff_tokens,
+                    crate::model::now_ms(),
+                );
+            }
             return;
         };
         let lsp_errors = self.servers.error_lines_for_root(&root);
@@ -7314,44 +7544,66 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
+                let verifier_passed_opt: Option<bool> = match result.status {
+                    crate::shadow_verifier::ShadowVerifyStatus::Passed => Some(true),
+                    crate::shadow_verifier::ShadowVerifyStatus::Failed { .. } => Some(false),
+                    crate::shadow_verifier::ShadowVerifyStatus::NoOracle
+                    | crate::shadow_verifier::ShadowVerifyStatus::InfraFault { .. } => None,
+                };
                 if s.shadow_gen.get(&thread_id).copied() == Some(generation) {
-                    let passed = matches!(
-                        result.status,
-                        crate::shadow_verifier::ShadowVerifyStatus::Passed
-                    );
                     let mut db_update = None;
+                    let mut settled_score: Option<f64> = None;
                     if let Some(thread) = s
                         .projects
                         .iter_mut()
                         .flat_map(|p| &mut p.threads)
                         .find(|t| t.id == thread_id)
+                        && let Some(rec) = thread.turn_history.last_mut()
                     {
-                        if let Some(rec) = thread.turn_history.last_mut() {
-                            let repeated_loop = rec.tools.iter().any(|(k, c, _)| {
-                                crate::trace_learning::is_loop_guard_tag(k) && *c >= 6
-                            });
-                            let score = crate::model::compute_outcome_score(
-                                rec.stop,
-                                rec.denied,
-                                Some(passed),
-                                false,
-                                repeated_loop,
-                            );
-                            rec.verifier_passed = Some(passed);
-                            rec.outcome_score = Some(score);
-                            if let Some(fin) = thread.finished.last_mut() {
-                                fin.verifier_passed = Some(passed);
-                                fin.outcome_score = Some(score);
-                            }
-                            if let Some(stored_id) = thread.stored {
-                                db_update = Some((stored_id, score));
-                            }
+                        let repeated_loop = rec.tools.iter().any(|(k, c, _)| {
+                            crate::trace_learning::is_loop_guard_tag(k) && *c >= 6
+                        });
+                        let score = crate::model::compute_outcome_score(
+                            rec.stop,
+                            rec.denied,
+                            verifier_passed_opt,
+                            false,
+                            repeated_loop,
+                        );
+                        rec.verifier_passed = verifier_passed_opt;
+                        rec.outcome_score = Some(score);
+                        settled_score = Some(score);
+                        if let Some(fin) = thread.finished.last_mut() {
+                            fin.verifier_passed = verifier_passed_opt;
+                            fin.outcome_score = Some(score);
+                        }
+                        if let Some(stored_id) = thread.stored {
+                            db_update = Some((stored_id, rec.started_at, score));
                         }
                     }
-                    if let (Some(store), Some((stored_id, score))) = (&s.store, db_update) {
-                        let _ = store.update_latest_turn_outcome(stored_id, Some(passed), score);
+                    if let (Some(store), Some((stored_id, started_at, score))) =
+                        (&s.store, db_update)
+                    {
+                        let _ = store.update_turn_outcome_by_started_at(
+                            stored_id,
+                            started_at,
+                            verifier_passed_opt,
+                            score,
+                        );
                     }
-                    if let Some(store) = &s.store {
+                    if let (Some(store), Some((root_key, _, eff_tokens))) =
+                        (&s.store, bandit_settle)
+                    {
+                        let final_score = settled_score.unwrap_or(0.5);
+                        let _ = crate::self_tuning::observe_turn_and_maybe_step(
+                            store,
+                            &root_key,
+                            final_score,
+                            eff_tokens,
+                            crate::model::now_ms(),
+                        );
+                    }
+                    if let (Some(store), Some(passed)) = (&s.store, verifier_passed_opt) {
                         crate::ace_memory::record_verifier_observation(
                             store,
                             &result.root,
@@ -7364,6 +7616,16 @@ impl Workspace {
                     }
                     s.shadow_results.insert(thread_id, result);
                     cx.notify();
+                } else if let (Some(store), Some((root_key, _, eff_tokens))) =
+                    (&s.store, bandit_settle)
+                {
+                    let _ = crate::self_tuning::observe_turn_and_maybe_step(
+                        store,
+                        &root_key,
+                        0.5,
+                        eff_tokens,
+                        crate::model::now_ms(),
+                    );
                 }
             });
         })
@@ -7479,6 +7741,16 @@ impl Workspace {
             _ => None,
         });
         let plan = thread.plan.clone();
+        let turn_diffs = thread.turn_diffs.clone();
+        let failed_tools: Vec<Block> = thread
+            .blocks
+            .iter()
+            .rev()
+            .filter(|b| matches!(b, Block::Tool(call) if call.status == crate::agent::Status::Failed))
+            .take(6)
+            .cloned()
+            .collect();
+        let shadow_snapshot = self.shadow_results.get(&thread_id).cloned();
         let disabled_skills = thread.disabled_skills.clone();
         let picks = thread.current_picks();
         cx.spawn(async move |this, cx| {
@@ -7486,6 +7758,9 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     let mut snapshot = Thread::new(thread_id, agent);
+                    for ft in failed_tools.into_iter().rev() {
+                        snapshot.blocks.push(ft);
+                    }
                     if let Some(msg) = last_user {
                         snapshot.blocks.push(Block::User(msg));
                     }
@@ -7493,10 +7768,12 @@ impl Workspace {
                         snapshot.blocks.push(Block::Text(reply));
                     }
                     snapshot.plan = plan;
-                    crate::context_gc::build_clean_handoff_brief(
+                    snapshot.turn_diffs = turn_diffs;
+                    crate::context_gc::build_sbr_handoff(
                         &snapshot,
                         root.as_deref(),
                         &lsp_errors,
+                        shadow_snapshot.as_ref(),
                     )
                 })
                 .await;
@@ -7892,6 +8169,16 @@ impl Workspace {
     }
 
     fn start_worktree_race(&mut self, goal: String, cx: &mut Context<Self>) {
+        let divergent_ui = crate::ui_creativity::is_ui_creative_goal(&goal);
+        self.start_worktree_race_with_mode(goal, divergent_ui, cx);
+    }
+
+    fn start_worktree_race_with_mode(
+        &mut self,
+        goal: String,
+        divergent_ui: bool,
+        cx: &mut Context<Self>,
+    ) {
         let project = self.project;
         let Some(origin) = self.current_thread() else {
             return;
@@ -7982,8 +8269,13 @@ impl Workspace {
                     .get_mut(project)
                     .and_then(|p| p.threads.iter_mut().find(|t| t.id == origin_thread_id))
                 {
+                    let label = if divergent_ui {
+                        "Divergent UI Race (Anchor vs Rebel #UI_DNA/1)"
+                    } else {
+                        "Heterogeneous Worktree A/B Race (Surgical vs Test-First)"
+                    };
                     origin_mut.blocks.push(Block::Notice(format!(
-                        "Started Worktree A/B Race for: {goal}"
+                        "Started {label} for: {goal}"
                     )));
                     origin_mut.invalidate_transcript();
                 }
@@ -7993,6 +8285,7 @@ impl Workspace {
                     origin_thread_id,
                     root,
                     goal: goal.clone(),
+                    divergent_ui,
                     thread_a_id,
                     thread_b_id,
                     wt_a,
@@ -8009,11 +8302,33 @@ impl Workspace {
                     .threads
                     .iter()
                     .position(|t| t.id == thread_b_id);
+                let seed = crate::model::now_ms() as u64 ^ (thread_b_id as u64).wrapping_mul(0x9e3779b9);
+                let (prompt_a, prompt_b) = if divergent_ui {
+                    (
+                        crate::ui_creativity::build_anchor_prompt(&goal),
+                        crate::ui_creativity::build_rebel_prompt(&goal, seed),
+                    )
+                } else {
+                    (
+                        crate::ui_creativity::build_strategy_a_prompt(&goal),
+                        crate::ui_creativity::build_strategy_b_prompt(&goal),
+                    )
+                };
                 if let Some(i) = pos_a {
-                    s.send_prompt_on_thread(project, i, format!("Race A: {goal}"), goal.clone(), cx);
+                    let label_a = if divergent_ui {
+                        format!("Anchor A: {goal}")
+                    } else {
+                        format!("Race A (Surgical): {goal}")
+                    };
+                    s.send_prompt_on_thread(project, i, label_a, prompt_a, cx);
                 }
                 if let Some(i) = pos_b {
-                    s.send_prompt_on_thread(project, i, format!("Race B: {goal}"), goal, cx);
+                    let label_b = if divergent_ui {
+                        format!("Rebel B: {goal}")
+                    } else {
+                        format!("Race B (Test-First): {goal}")
+                    };
+                    s.send_prompt_on_thread(project, i, label_b, prompt_b, cx);
                 }
             });
         })
@@ -8116,6 +8431,304 @@ impl Workspace {
                 );
             }
         }
+
+        if self.active_pstack.contains_key(&thread_id) {
+            if !succeeded {
+                self.active_pstack.remove(&thread_id);
+                return;
+            }
+            let loc = self.projects.iter().enumerate().find_map(|(p_idx, p)| {
+                p.threads.iter().enumerate().find_map(|(t_idx, t)| {
+                    if t.id == thread_id {
+                        let reply = t
+                            .blocks
+                            .iter()
+                            .rev()
+                            .find_map(|b| match b {
+                                Block::Text(s) if !s.trim().is_empty() => Some(s.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let root = resolve_active_roots(p.roots(), Some(&t.worktrees))
+                            .into_iter()
+                            .next();
+                        Some((p_idx, t_idx, reply, root))
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((p_idx, t_idx, reply, root)) = loc
+                && let Some(mut run) = self.active_pstack.remove(&thread_id)
+            {
+                match run.phase {
+                    crate::pstack::RunPhase::Plan => {
+                        if let Some(spec) = crate::pstack::parse_plan_spec(&reply) {
+                            let comps = root
+                                .as_deref()
+                                .filter(|_| !spec.target_files.is_empty())
+                                .map(|r| crate::pstack::partition_target_components(r, &spec.target_files))
+                                .unwrap_or_default();
+                            if comps.len() >= 2
+                                && let Some(root_dir) = root.clone()
+                            {
+                                let take_comps: Vec<Vec<PathBuf>> =
+                                    comps.into_iter().take(3).collect();
+                                let n = take_comps.len();
+                                if let Some(t) = self.projects[p_idx].threads.get_mut(t_idx) {
+                                    t.blocks.push(Block::Notice(format!(
+                                        "@DAG fanning out {n} disjoint component(s) into parallel worktrees"
+                                    )));
+                                    t.invalidate_transcript();
+                                }
+                                run.plan = Some(spec.clone());
+                                run.phase = crate::pstack::RunPhase::Patch;
+                                let agent = self.projects[p_idx].threads[t_idx].agent;
+                                let disabled_skills =
+                                    self.projects[p_idx].threads[t_idx].disabled_skills.clone();
+                                let picks = self.projects[p_idx].threads[t_idx].current_picks();
+                                let dag_id = format!("dag-{}-{}", crate::model::now_ms(), thread_id);
+                                cx.spawn(async move |this, cx| {
+                                    let root_bg = root_dir.clone();
+                                    let wts = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            crate::pipeline::create_dag_worktrees(&root_bg, &dag_id, n)
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |s, cx| {
+                                        let Ok(worktrees) = wts else {
+                                            // Fallback to single-thread Patch on worktree failure.
+                                            if let Some(prompt) =
+                                                run.next_prompt(Some(&root_dir), None)
+                                            {
+                                                s.active_pstack.insert(thread_id, run);
+                                                s.send_prompt_on_thread(
+                                                    p_idx,
+                                                    t_idx,
+                                                    "P-Stack Patch".to_string(),
+                                                    prompt,
+                                                    cx,
+                                                );
+                                            }
+                                            return;
+                                        };
+                                        let mut slots = Vec::with_capacity(worktrees.len());
+                                        for (ci, (wt, files)) in worktrees
+                                            .into_iter()
+                                            .zip(take_comps.into_iter())
+                                            .enumerate()
+                                        {
+                                            let c_idx = s.prepare_fresh_thread(
+                                                p_idx,
+                                                agent,
+                                                disabled_skills.clone(),
+                                                Some(picks.clone()),
+                                                false,
+                                                cx,
+                                            );
+                                            s.projects[p_idx].threads[c_idx]
+                                                .worktrees
+                                                .insert(root_dir.clone(), wt.clone());
+                                            let child_id = s.projects[p_idx].threads[c_idx].id;
+                                            let file_list = files
+                                                .iter()
+                                                .map(|p| p.display().to_string())
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            let prompt = format!(
+                                                "#DAG_NODE c{ci}/{n}\n@OBJ {}\n@SCOPE [{file_list}]\n@REQ edit_only_scope_files=1 run_fast_verify=1",
+                                                spec.objective
+                                            );
+                                            slots.push((child_id, wt, false));
+                                            s.send_prompt_on_thread(
+                                                p_idx,
+                                                c_idx,
+                                                format!("DAG c{ci}: {}", spec.objective),
+                                                prompt,
+                                                cx,
+                                            );
+                                        }
+                                        s.pending_dag_fanout.insert(
+                                            thread_id,
+                                            DagFanoutState {
+                                                project: p_idx,
+                                                origin_thread_id: thread_id,
+                                                root: root_dir,
+                                                run,
+                                                slots,
+                                            },
+                                        );
+                                    });
+                                })
+                                .detach();
+                                return;
+                            }
+                            if root.is_some()
+                                && !spec.target_files.is_empty()
+                            {
+                                if let Some(t) = self.projects[p_idx].threads.get_mut(t_idx) {
+                                    t.blocks.push(Block::Notice(format!(
+                                        "@DAG {} component(s) across {} target file(s)",
+                                        comps.len(),
+                                        spec.target_files.len()
+                                    )));
+                                    t.invalidate_transcript();
+                                }
+                            }
+                            run.plan = Some(spec);
+                        }
+                        run.phase = crate::pstack::RunPhase::Patch;
+                        if let Some(prompt) = run.next_prompt(root.as_deref(), None) {
+                            self.active_pstack.insert(thread_id, run);
+                            self.send_prompt_on_thread(
+                                p_idx,
+                                t_idx,
+                                "P-Stack Patch".to_string(),
+                                prompt,
+                                cx,
+                            );
+                        }
+                    }
+                    crate::pstack::RunPhase::Patch | crate::pstack::RunPhase::Repair => {
+                        let cmd = run
+                            .plan
+                            .as_ref()
+                            .and_then(|p| p.verification_cmd.clone())
+                            .or_else(|| {
+                                root.as_deref()
+                                    .and_then(crate::shadow_verifier::detect_fast_check_command)
+                                    .map(|(bin, args)| format!("{bin} {}", args.join(" ")))
+                            });
+                        if let (Some(r), Some(verify_cmd)) = (root.clone(), cmd) {
+                            cx.spawn(async move |this, cx| {
+                                let prove = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        crate::pstack::run_prove(&r, &verify_cmd, (0, 0))
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |s, cx| {
+                                    let next_phase = run.advance_after_prove(prove);
+                                    if matches!(
+                                        next_phase,
+                                        crate::pstack::RunPhase::Repair
+                                            | crate::pstack::RunPhase::Polish
+                                    ) && let Some(prompt) = run.next_prompt(root.as_deref(), None)
+                                    {
+                                        let label = if next_phase == crate::pstack::RunPhase::Repair
+                                        {
+                                            format!(
+                                                "P-Stack Repair {}/{}",
+                                                run.repair_attempt, run.max_repair_attempts
+                                            )
+                                        } else {
+                                            "P-Stack Polish".to_string()
+                                        };
+                                        s.active_pstack.insert(thread_id, run);
+                                        s.send_prompt_on_thread(p_idx, t_idx, label, prompt, cx);
+                                    } else if let Some(t) =
+                                        s.projects.get_mut(p_idx).and_then(|p| {
+                                            p.threads.iter_mut().find(|t| t.id == thread_id)
+                                        })
+                                    {
+                                        t.blocks.push(Block::Notice(format!(
+                                            "P-Stack finished in phase {next_phase:?}"
+                                        )));
+                                        t.invalidate_transcript();
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        } else if let Some(t) = self.projects[p_idx].threads.get_mut(t_idx) {
+                            t.blocks.push(Block::Notice(
+                                "P-Stack skipped Prove (no verification command detected)."
+                                    .to_string(),
+                            ));
+                            t.invalidate_transcript();
+                        }
+                    }
+                    crate::pstack::RunPhase::Polish => {
+                        if let Some(t) = self.projects[p_idx].threads.get_mut(t_idx) {
+                            t.blocks.push(Block::Notice("P-Stack completed.".to_string()));
+                            t.invalidate_transcript();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Complete parallel `@DAG` fan-out slots when their child threads finish.
+        let finished_dag_origin = self.pending_dag_fanout.iter_mut().find_map(|(origin, dag)| {
+            let mut touched = false;
+            for (child_id, _, done) in &mut dag.slots {
+                if *child_id == thread_id {
+                    *done = true;
+                    touched = true;
+                }
+            }
+            (touched && dag.slots.iter().all(|(_, _, done)| *done)).then_some(*origin)
+        });
+        if let Some(origin_id) = finished_dag_origin
+            && let Some(dag) = self.pending_dag_fanout.remove(&origin_id)
+        {
+            let root = dag.root.clone();
+            let wts: Vec<PathBuf> = dag.slots.iter().map(|(_, wt, _)| wt.clone()).collect();
+            let project = dag.project;
+            let mut run = dag.run;
+            cx.spawn(async move |this, cx| {
+                let root_bg = root.clone();
+                let (merged_files, errors) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut applied = 0usize;
+                        let mut errs = Vec::new();
+                        let mut to_clean = Vec::new();
+                        for wt in &wts {
+                            match crate::pipeline::apply_winner_patch_to_root(&root_bg, wt) {
+                                Ok(n) => {
+                                    applied += n;
+                                    to_clean.push(wt.clone());
+                                }
+                                Err(e) => {
+                                    errs.push(format!("{} ({e})", wt.display()));
+                                }
+                            }
+                        }
+                        if !to_clean.is_empty() {
+                            crate::pipeline::cleanup_dag_worktrees(&root_bg, &to_clean);
+                        }
+                        (applied, errs)
+                    })
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    if let Some(origin_idx) = s
+                        .projects
+                        .get(project)
+                        .and_then(|p| p.threads.iter().position(|t| t.id == origin_id))
+                    {
+                        let notice = if errors.is_empty() {
+                            format!("@DAG merged {merged_files} file(s) from parallel worktrees.")
+                        } else {
+                            format!(
+                                "@DAG merged {merged_files} file(s); failed to apply: {}",
+                                errors.join("; ")
+                            )
+                        };
+                        if let Some(t) = s.projects[project].threads.get_mut(origin_idx) {
+                            t.blocks.push(Block::Notice(notice));
+                            t.invalidate_transcript();
+                        }
+                        run.phase = crate::pstack::RunPhase::Patch;
+                        s.active_pstack.insert(origin_id, run);
+                        s.handle_pipeline_turn_done(origin_id, errors.is_empty(), cx);
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn finish_worktree_race(&mut self, race: WorktreeRaceState, cx: &mut Context<Self>) {
@@ -8157,40 +8770,106 @@ impl Workspace {
             tracked + untracked
         }
 
+        fn touched_paths(wt: &Path) -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            for args in [
+                vec!["diff", "--name-only", "HEAD"],
+                vec!["ls-files", "--others", "--exclude-standard"],
+            ] {
+                if let Ok(res) = std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(wt)
+                    .output()
+                    && res.status.success()
+                {
+                    for rel in String::from_utf8_lossy(&res.stdout).lines() {
+                        let rel = rel.trim();
+                        if !rel.is_empty() {
+                            out.push(wt.join(rel));
+                        }
+                    }
+                }
+            }
+            out
+        }
+
         cx.spawn(async move |this, cx| {
             let notice = cx
                 .background_executor()
                 .spawn(async move {
+                    let touched_a = touched_paths(&race.wt_a);
+                    let touched_b = touched_paths(&race.wt_b);
                     let verify_a =
-                        crate::shadow_verifier::verify_project_sync(&race.wt_a, &[], &[], None);
+                        crate::shadow_verifier::verify_project_sync(&race.wt_a, &touched_a, &[], None);
                     let verify_b =
-                        crate::shadow_verifier::verify_project_sync(&race.wt_b, &[], &[], None);
+                        crate::shadow_verifier::verify_project_sync(&race.wt_b, &touched_b, &[], None);
                     let diff_a = count_diff_lines(&race.wt_a);
                     let diff_b = count_diff_lines(&race.wt_b);
-                    let score_a = crate::pipeline::score_race_candidate(
+                    let (craft_a, craft_b, div_pct) = if race.divergent_ui {
+                        let ra = crate::ui_creativity::analyze_ui_craft(&race.wt_a, &touched_a);
+                        let rb = crate::ui_creativity::analyze_ui_craft(&race.wt_b, &touched_b);
+                        let dist = crate::ui_creativity::structural_divergence_distance(
+                            &ra.fingerprint,
+                            &rb.fingerprint,
+                        );
+                        (
+                            (ra.files_scanned > 0).then_some(ra.craft_score),
+                            (rb.files_scanned > 0).then_some(rb.craft_score),
+                            Some((dist * 100.0).round() as u8),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                    let score_a = crate::pipeline::score_race_candidate_with_craft(
                         "A",
                         race.wt_a.clone(),
                         &verify_a,
                         diff_a,
+                        craft_a,
                     );
-                    let score_b = crate::pipeline::score_race_candidate(
+                    let score_b = crate::pipeline::score_race_candidate_with_craft(
                         "B",
                         race.wt_b.clone(),
                         &verify_b,
                         diff_b,
+                        craft_b,
                     );
                     let winner = crate::pipeline::pick_race_winner(&score_a, &score_b);
-                    let notice = format!(
-                        "Worktree Race finished for \"{}\": Winner is Candidate {} (passed: {}, errors: {}, diff lines: {}) at {}",
-                        race.goal,
-                        winner.label,
-                        winner.passed,
-                        winner.error_count,
-                        winner.diff_lines,
-                        winner.worktree.display()
-                    );
-                    crate::pipeline::cleanup_race_worktrees(&race.root, &race.wt_a, &race.wt_b);
-                    notice
+                    let extra = match (winner.craft_score, div_pct) {
+                        (Some(cs), Some(dp)) => {
+                            format!(", craft: {cs}/100, divergence: {dp}%")
+                        }
+                        (Some(cs), None) => format!(", craft: {cs}/100"),
+                        _ => String::new(),
+                    };
+                    match crate::pipeline::apply_winner_patch_to_root(&race.root, &winner.worktree) {
+                        Ok(applied_files) => {
+                            let notice = format!(
+                                "Worktree Race finished for \"{}\": Winner is Candidate {} (passed: {}, verified: {}, errors: {}, diff lines: {}{}) — applied {} file{} to workspace.",
+                                race.goal,
+                                winner.label,
+                                winner.passed,
+                                winner.verified,
+                                winner.error_count,
+                                winner.diff_lines,
+                                extra,
+                                applied_files,
+                                if applied_files == 1 { "" } else { "s" },
+                            );
+                            crate::pipeline::cleanup_race_worktrees(&race.root, &race.wt_a, &race.wt_b);
+                            notice
+                        }
+                        Err(err) => format!(
+                            "Worktree Race finished for \"{}\": Winner is Candidate {} (passed: {}, errors: {}, diff lines: {}{}) — FAILED to auto-apply ({err}). Worktree preserved at {}",
+                            race.goal,
+                            winner.label,
+                            winner.passed,
+                            winner.error_count,
+                            winner.diff_lines,
+                            extra,
+                            winner.worktree.display(),
+                        ),
+                    }
                 })
                 .await;
 

@@ -117,7 +117,7 @@ impl Store {
         }
     }
 
-    fn open_in(dir: &Path) -> rusqlite::Result<Store> {
+    pub(crate) fn open_in(dir: &Path) -> rusqlite::Result<Store> {
         std::fs::create_dir_all(dir).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         let path = dir.join("chat.db");
         let mut writer = connect(&path)?;
@@ -509,23 +509,53 @@ impl Store {
         })
     }
 
-    /// Update the most recent persisted turn for `thread_id` with asynchronous
-    /// grounded outcome signals (e.g. shadow verifier result or diff revert).
-    pub fn update_latest_turn_outcome(
+    /// Update the persisted turn matching `(thread_id, started_at)` with asynchronous
+    /// grounded outcome signals (falling back to the latest turn only if no exact
+    /// timestamp match exists), preventing cross-turn overwrites on rapid cancel/restart.
+    pub fn update_turn_outcome_by_started_at(
         &self,
         thread_id: i64,
+        started_at: i64,
         verifier_passed: Option<bool>,
         outcome_score: f64,
     ) -> rusqlite::Result<()> {
         let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        writer.execute(
+        let updated = writer.execute(
             "UPDATE turns
-             SET verifier_passed = COALESCE(?2, verifier_passed),
-                 outcome_score = ?3
-             WHERE id = (SELECT id FROM turns WHERE thread = ?1 ORDER BY started_at DESC, id DESC LIMIT 1)",
-            params![thread_id, verifier_passed.map(i64::from), outcome_score],
+             SET verifier_passed = COALESCE(?3, verifier_passed),
+                 outcome_score = ?4
+             WHERE id = (
+                 SELECT id FROM turns
+                 WHERE thread = ?1 AND started_at = ?2
+                 ORDER BY id DESC LIMIT 1
+             )",
+            params![
+                thread_id,
+                started_at,
+                verifier_passed.map(i64::from),
+                outcome_score
+            ],
         )?;
+        if updated == 0 {
+            writer.execute(
+                "UPDATE turns
+                 SET verifier_passed = COALESCE(?2, verifier_passed),
+                     outcome_score = ?3
+                 WHERE id = (SELECT id FROM turns WHERE thread = ?1 ORDER BY started_at DESC, id DESC LIMIT 1)",
+                params![thread_id, verifier_passed.map(i64::from), outcome_score],
+            )?;
+        }
         Ok(())
+    }
+
+    /// Remove bogus non-command ``Fastest verified check: `diagnostics` `` ACE
+    /// bullets written before tri-state `NoOracle` verification existed.
+    pub fn purge_bogus_diagnostics_ace_bullets(&self) -> rusqlite::Result<usize> {
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.execute(
+            "DELETE FROM ace_memory_bullets WHERE rule_text = 'Fastest verified check: `diagnostics`'",
+            [],
+        )
     }
 
     /// Aggregate grounded performance metrics for a specific `(project_root, policy_version)`
@@ -756,12 +786,15 @@ impl Store {
         Ok(())
     }
 
-    /// Load all bitemporal ACE memory bullets for `project_root`.
+    /// Load all bitemporal ACE memory bullets for `project_root`, filtering out
+    /// legacy non-command ``diagnostics`` bullets.
     pub fn load_ace_bullets(
         &self,
         project_root: &str,
     ) -> rusqlite::Result<Vec<crate::ace_memory::AceBullet>> {
-        read_ace_bullets(&self.read, project_root)
+        let mut bullets = read_ace_bullets(&self.read, project_root)?;
+        bullets.retain(|b| b.rule_text != "Fastest verified check: `diagnostics`");
+        Ok(bullets)
     }
 
     /// Upsert a single bitemporal ACE memory bullet.
@@ -2692,7 +2725,7 @@ mod tests {
 
         let thread_id = projects[0].threads[0].stored.expect("thread stored");
         store
-            .update_latest_turn_outcome(thread_id, Some(true), 1.0)
+            .update_turn_outcome_by_started_at(thread_id, 1_000, Some(true), 1.0)
             .unwrap();
 
         let reopened = Store::open_in(&dir).unwrap();

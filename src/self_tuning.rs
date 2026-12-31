@@ -19,8 +19,18 @@ pub const BANDIT_DISCOUNT_GAMMA: f64 = 0.96;
 pub const MIN_CANARY_TURNS: u64 = 5;
 /// Minimum turns before the emergency circuit-breaker can roll back a bad canary.
 pub const MIN_CIRCUIT_BREAKER_TURNS: u64 = 3;
-/// Target uncached input tokens per turn for the primal–dual cost pacer.
-pub const TARGET_UNCACHED_INPUT_TOKENS: f64 = 6_000.0;
+/// Target effective compute tokens per turn for the primal–dual cost pacer
+/// (`input + cache_read/10 + 4*output`). Calibrated against live telemetry so
+/// normal warm-cache turns do not pin `lambda` at its ceiling.
+pub const TARGET_UNCACHED_INPUT_TOKENS: f64 = 60_000.0;
+
+/// Compute cache- and output-weighted effective tokens so the primal–dual pacer
+/// prices both uncached input cliffs and multi-million cache-read span loops.
+pub const fn effective_compute_tokens(input: u64, output: u64, cache_read: u64) -> u64 {
+    input
+        .saturating_add(cache_read / 10)
+        .saturating_add(output.saturating_mul(4))
+}
 
 /// Discovery strategy arm tuned per repository.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -346,8 +356,26 @@ impl BanditState {
         priors: &HashMap<String, GlobalArmPrior>,
         rng: &mut impl Rng,
     ) -> ProjectPolicy {
+        self.propose_candidate_for_repo(current, priors, 0, 0, rng)
+    }
+
+    /// Propose a bounded candidate policy while hard-gating `DiscoveryMode::DirectFirst`
+    /// off for medium/large indexed repositories (`>= 25` files or `>= 50_000` raw tokens).
+    pub fn propose_candidate_for_repo(
+        &self,
+        current: &ProjectPolicy,
+        priors: &HashMap<String, GlobalArmPrior>,
+        indexed_files: usize,
+        raw_tokens: u64,
+        rng: &mut impl Rng,
+    ) -> ProjectPolicy {
         let mut next = current.clone();
-        let d_keys: Vec<&str> = DiscoveryMode::ALL.iter().map(|m| m.arm_key()).collect();
+        let allow_direct_first = indexed_files < 25 && raw_tokens < 50_000;
+        let d_keys: Vec<&str> = DiscoveryMode::ALL
+            .iter()
+            .filter(|m| allow_direct_first || **m != DiscoveryMode::DirectFirst)
+            .map(|m| m.arm_key())
+            .collect();
         let chosen_d = self.select_arm(&d_keys, priors, rng);
         next.discovery_mode = DiscoveryMode::ALL
             .into_iter()
@@ -541,6 +569,197 @@ pub fn evaluate_canary_gate(
     }
 }
 
+/// Compact 8-feature pre-turn context vector for Contextual LinTS routing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TurnContextFeatures {
+    pub x: [f64; 8],
+}
+
+impl TurnContextFeatures {
+    /// Build normalized pre-turn features:
+    /// `[1.0, is_cold_turn_1, log_context_used, prev_cache_hit, log_repo_files, prev_fail, prev_loop, depth_norm]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        is_cold_turn_1: bool,
+        context_used: u64,
+        prev_cache_hit_ratio: f64,
+        repo_files: usize,
+        prev_verifier_failed: bool,
+        prev_had_loop: bool,
+        depth: usize,
+    ) -> Self {
+        Self {
+            x: [
+                1.0,
+                if is_cold_turn_1 { 1.0 } else { 0.0 },
+                ((context_used as f64 + 1.0).ln() / 13.0).clamp(0.0, 1.0),
+                prev_cache_hit_ratio.clamp(0.0, 1.0),
+                ((repo_files as f64 + 1.0).ln() / 8.0).clamp(0.0, 1.0),
+                if prev_verifier_failed { 1.0 } else { 0.0 },
+                if prev_had_loop { 1.0 } else { 0.0 },
+                (depth as f64 / 30.0).clamp(0.0, 1.0),
+            ],
+        }
+    }
+}
+
+/// Diagonal-ridge posterior state for one Contextual LinTS arm.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LinTsArm {
+    pub prec_diag: [f64; 8],
+    pub b_vec: [f64; 8],
+    pub n: u64,
+}
+
+impl Default for LinTsArm {
+    fn default() -> Self {
+        Self {
+            prec_diag: [1.0; 8],
+            b_vec: [0.0; 8],
+            n: 0,
+        }
+    }
+}
+
+impl LinTsArm {
+    pub fn observe(&mut self, features: &TurnContextFeatures, reward_01: f64) {
+        let r = reward_01.clamp(0.0, 1.0);
+        for i in 0..8 {
+            let xi = features.x[i];
+            self.prec_diag[i] += xi * xi;
+            self.b_vec[i] += xi * r;
+        }
+        self.n = self.n.saturating_add(1);
+    }
+
+    pub fn mean_score(&self, features: &TurnContextFeatures) -> f64 {
+        let mut sum = 0.0;
+        for i in 0..8 {
+            let w_i = self.b_vec[i] / self.prec_diag[i].max(1e-6);
+            sum += w_i * features.x[i];
+        }
+        sum
+    }
+
+    pub fn sample_score(&self, features: &TurnContextFeatures, rng: &mut impl Rng) -> f64 {
+        let mut sum = 0.0;
+        for i in 0..8 {
+            let prec = self.prec_diag[i].max(1e-6);
+            let mean = self.b_vec[i] / prec;
+            let std = (0.25 / prec).sqrt();
+            sum += (mean + std * sample_standard_normal(rng)) * features.x[i];
+        }
+        sum
+    }
+}
+
+/// Lightweight Contextual Linear Thompson Sampling router across per-turn arms.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextualLinTs {
+    pub arms: HashMap<String, LinTsArm>,
+}
+
+impl ContextualLinTs {
+    pub fn observe(&mut self, arm_key: &str, features: &TurnContextFeatures, reward_01: f64) {
+        self.arms
+            .entry(arm_key.to_owned())
+            .or_default()
+            .observe(features, reward_01);
+    }
+
+    pub fn select_arm<'a>(
+        &self,
+        arm_keys: &[&'a str],
+        features: &TurnContextFeatures,
+        rng: &mut impl Rng,
+    ) -> &'a str {
+        let mut best_key = arm_keys[0];
+        let mut best_score = f64::NEG_INFINITY;
+        for &key in arm_keys {
+            let score = self
+                .arms
+                .get(key)
+                .copied()
+                .unwrap_or_default()
+                .sample_score(features, rng);
+            if score > best_score {
+                best_score = score;
+                best_key = key;
+            }
+        }
+        best_key
+    }
+
+    /// Route effort tier (`"low"` | `"medium"` | `"high"`) dynamically per turn.
+    pub fn route_effort_tier(
+        &self,
+        features: &TurnContextFeatures,
+        rng: &mut impl Rng,
+    ) -> &'static str {
+        // Hard safety escalation after a failed verifier or tool loop.
+        if features.x[5] > 0.5 || features.x[6] > 0.5 {
+            return "high";
+        }
+        self.select_arm(&["low", "medium", "high"], features, rng)
+    }
+}
+
+/// Anytime-valid Empirical-Bernstein / Martingale (`MEL-OPE`) confidence radius
+/// valid under continuous optional stopping at any sample size `n >= 1`.
+pub fn mel_ope_confidence_radius(n: u64, sample_var: f64, alpha: f64) -> f64 {
+    if n == 0 {
+        return f64::INFINITY;
+    }
+    let nf = n as f64;
+    let a = alpha.clamp(1e-6, 0.5);
+    let log_term = (2.0 * (nf + 1.0) * (nf + 1.0) / a).ln();
+    let var = sample_var.max(0.01);
+    (2.0 * var * log_term / nf).sqrt() + (3.0 * log_term / nf)
+}
+
+/// Optional-stopping-safe canary gate combining hard safety floors with
+/// anytime-valid `MEL-OPE` confidence bounds `[L_n, U_n]` on `canary - parent`.
+pub fn evaluate_canary_gate_mel_ope(
+    canary: &PolicyPerformance,
+    parent: &PolicyPerformance,
+    delta_var: f64,
+) -> CanaryDecision {
+    if canary.turns < MIN_CIRCUIT_BREAKER_TURNS {
+        return CanaryDecision::KeepWaiting;
+    }
+    if parent.turns > 0 {
+        if canary.avg_outcome_score < parent.avg_outcome_score - 0.25 {
+            return CanaryDecision::Rollback(format!(
+                "sharp outcome_score regression ({:.2} < {:.2})",
+                canary.avg_outcome_score, parent.avg_outcome_score
+            ));
+        }
+        if canary.non_revert_rate < parent.non_revert_rate - 0.15 {
+            return CanaryDecision::Rollback(format!(
+                "sharp non_revert_rate regression ({:.0}% < {:.0}%)",
+                canary.non_revert_rate * 100.0,
+                parent.non_revert_rate * 100.0
+            ));
+        }
+        let delta = canary.avg_outcome_score - parent.avg_outcome_score;
+        let radius = mel_ope_confidence_radius(canary.turns, delta_var, 0.05);
+        let lower = delta - radius;
+        let upper = delta + radius;
+        if upper < 0.0 {
+            return CanaryDecision::Rollback(format!(
+                "MEL-OPE upper bound negative ({upper:.3} < 0)"
+            ));
+        }
+        if lower > 0.0 {
+            return CanaryDecision::Promote;
+        }
+    }
+    if canary.turns < MIN_CANARY_TURNS {
+        return CanaryDecision::KeepWaiting;
+    }
+    evaluate_canary_gate(canary, parent)
+}
+
 /// Observe a completed turn for `project_root`, update per-project bandit counts
 /// and anonymous global priors, evaluate any active canary gate (promoting or
 /// rolling back automatically), and periodically launch a new bounded canary.
@@ -589,9 +808,15 @@ pub fn observe_turn_and_maybe_step(
     } else if state.bandit.observations >= 10 && state.bandit.observations.is_multiple_of(10) {
         let priors = store.load_global_priors();
         let mut rng = rand::rng();
-        let candidate = state
-            .bandit
-            .propose_candidate(&state.active_policy, &priors, &mut rng);
+        let (indexed_files, raw_tokens) =
+            crate::codebase_index::index_scale_stats(std::path::Path::new(project_root));
+        let candidate = state.bandit.propose_candidate_for_repo(
+            &state.active_policy,
+            &priors,
+            indexed_files,
+            raw_tokens,
+            &mut rng,
+        );
         let _ = state.start_canary(candidate, now_ms);
     } else {
         state.updated_at = now_ms;
@@ -760,5 +985,75 @@ mod tests {
         assert!(!state.canary_active);
         assert_eq!(state.active_version, orig_hash);
         assert_eq!(state.rollbacks, 1);
+    }
+
+    #[test]
+    fn compute_weighted_tokens_and_large_repo_direct_first_gate() {
+        assert_eq!(effective_compute_tokens(10_000, 1_000, 100_000), 24_000);
+        let bandit = BanditState::default();
+        let priors = HashMap::new();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        for _ in 0..20 {
+            let cand = bandit.propose_candidate_for_repo(
+                &ProjectPolicy::default(),
+                &priors,
+                40,
+                120_000,
+                &mut rng,
+            );
+            assert_ne!(cand.discovery_mode, DiscoveryMode::DirectFirst);
+        }
+    }
+
+    #[test]
+    fn contextual_lints_separates_cold_and_warm_contexts() {
+        let mut router = ContextualLinTs::default();
+        let cold = TurnContextFeatures::build(true, 10_000, 0.0, 200, false, false, 1);
+        let warm = TurnContextFeatures::build(false, 80_000, 0.95, 200, false, false, 12);
+
+        for _ in 0..25 {
+            router.observe("high", &cold, 0.95);
+            router.observe("low", &cold, 0.15);
+            router.observe("low", &warm, 0.95);
+            router.observe("high", &warm, 0.20);
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(13);
+        let cold_high = (0..30)
+            .filter(|_| router.route_effort_tier(&cold, &mut rng) == "high")
+            .count();
+        let warm_low = (0..30)
+            .filter(|_| router.route_effort_tier(&warm, &mut rng) == "low")
+            .count();
+        assert!(cold_high >= 22, "expected high on cold turns, got {cold_high}/30");
+        assert!(warm_low >= 22, "expected low on warm turns, got {warm_low}/30");
+
+        let post_fail = TurnContextFeatures::build(false, 40_000, 0.9, 200, true, false, 5);
+        assert_eq!(router.route_effort_tier(&post_fail, &mut rng), "high");
+    }
+
+    #[test]
+    fn mel_ope_gate_holds_under_small_sample_noise_and_shrinks_with_n() {
+        let r5 = mel_ope_confidence_radius(5, 0.05, 0.05);
+        let r50 = mel_ope_confidence_radius(50, 0.05, 0.05);
+        assert!(r50 < r5);
+
+        let parent = PolicyPerformance {
+            turns: 20,
+            avg_outcome_score: 0.50,
+            non_revert_rate: 0.95,
+            verifier_pass_rate: Some(0.90),
+            avg_uncached_input: 20_000.0,
+            cache_hit_ratio: 0.95,
+            avg_duration_ms: 15_000.0,
+        };
+        let early_noisy = PolicyPerformance {
+            turns: 3,
+            avg_outcome_score: 0.45,
+            ..parent.clone()
+        };
+        assert_eq!(
+            evaluate_canary_gate_mel_ope(&early_noisy, &parent, 0.05),
+            CanaryDecision::KeepWaiting
+        );
     }
 }

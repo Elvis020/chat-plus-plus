@@ -29,10 +29,433 @@ const SLICE_BYTES_TOOL: &str = "slice_bytes";
 const AST_SLICE_TOOL: &str = "ast_slice";
 const REVIEW_CONTEXT_TOOL: &str = "review_context";
 const READ_SPILL_TOOL: &str = "read_spill";
+const XPATCH_TOOL: &str = "xpatch";
+const UI_DNA_TOOL: &str = "ui_dna";
+const UI_CRAFT_TOOL: &str = "ui_craft_check";
 const MAX_BATCH_SLICES: usize = 8;
 const MAX_BATCH_OUTPUT_BYTES: usize = 32 * 1024;
 /// Longer titles are cut here; the thread list shows far less anyway.
 const TITLE_LIMIT: usize = 120;
+
+/// Per-session machine wire state powering `=304` read deduplication and
+/// invalidation after `xpatch` mutations.
+#[derive(Debug, Default)]
+struct SessionWireState {
+    seen_slices: HashMap<(PathBuf, String), (String, usize)>,
+    call_seq: usize,
+}
+
+impl SessionWireState {
+    fn next_seq(&mut self) -> usize {
+        self.call_seq = self.call_seq.saturating_add(1);
+        self.call_seq
+    }
+
+    fn check_or_record(
+        &mut self,
+        canon_path: &Path,
+        range_key: &str,
+        rel_path: &str,
+        content_for_hash: &str,
+        force: bool,
+    ) -> Option<String> {
+        let hash10 = crate::spill_firewall::content_hash_10(content_for_hash);
+        let key = (canon_path.to_path_buf(), range_key.to_owned());
+        if !force
+            && let Some((prev_hash, prev_seq)) = self.seen_slices.get(&key)
+            && prev_hash == &hash10
+        {
+            return Some(format!(
+                "=304 cas_{hash10} {rel_path} ({range_key}) unchanged_since=#{prev_seq} (pass force:true to re-read)"
+            ));
+        }
+        let seq = self.next_seq();
+        self.seen_slices.insert(key, (hash10, seq));
+        None
+    }
+
+    fn invalidate_file(&mut self, canon_path: &Path) {
+        self.seen_slices.retain(|(p, _), _| p != canon_path);
+    }
+}
+
+/// 2-char base64url FNV-1a content hash for a trimmed line (`#HL1` anchor).
+pub(crate) fn line_hash_2(line: &str) -> [char; 2] {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in line.trim().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    [
+        ALPHABET[((h >> 6) & 63) as usize] as char,
+        ALPHABET[(h & 63) as usize] as char,
+    ]
+}
+
+fn line_hash_str(line: &str) -> String {
+    let h = line_hash_2(line);
+    let mut s = String::with_capacity(2);
+    s.push(h[0]);
+    s.push(h[1]);
+    s
+}
+
+fn parse_hl_anchor(raw: &str) -> Result<(usize, String), String> {
+    let (num, h) = raw
+        .trim()
+        .split_once('#')
+        .ok_or_else(|| format!("Invalid anchor {raw:?}: expected `<line>#<h2?>`."))?;
+    let line_no = num
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| format!("Invalid line number in anchor {raw:?}."))?;
+    if h.len() != 2 {
+        return Err(format!("Invalid 2-char hash in anchor {raw:?}."));
+    }
+    Ok((line_no, h.to_owned()))
+}
+
+fn format_hl_window(rel_path: &str, lines: &[&str], center_line: usize) -> String {
+    if lines.is_empty() {
+        return format!("{rel_path} (empty file)");
+    }
+    let idx0 = center_line.saturating_sub(1).min(lines.len() - 1);
+    let start = idx0.saturating_sub(3);
+    let end = (start + 7).min(lines.len() - 1);
+    let mut out = vec![format!("@HL1 {rel_path}[{}..={}/{}]", start + 1, end + 1, lines.len())];
+    for (i, line) in lines.iter().enumerate().take(end + 1).skip(start) {
+        out.push(format!("{}#{}|{}", i + 1, line_hash_str(line), line));
+    }
+    out.join("\n")
+}
+
+fn describe_xpatch() -> Value {
+    json!({
+        "name": XPATCH_TOOL,
+        "description": "Atomic hash-anchored multi-hunk patcher (`#HL1`). Ops: [\"R\",path,\"s#h2\",\"e#h2\",new], [\"I+\",path,\"l#h2\",txt], [\"I-\",path,\"l#h2\",txt], [\"D\",path,\"s#h2\",\"e#h2\"]. Runs inline shadow verify when v=true (default).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ops": {"type": "array", "description": "Positional patch op tuples."},
+                "v": {"type": "boolean", "description": "Run inline shadow_verifier after writing (default true)."},
+                "worktree": {"type": "string", "description": "Optional active worktree path."}
+            },
+            "required": ["ops"]
+        }
+    })
+}
+
+fn describe_ui_dna() -> Value {
+    json!({
+        "name": UI_DNA_TOOL,
+        "description": "Sample an orthogonal `#UI_DNA/1` creative genome (layout, type, surface, density, motion + anti-slop `@BAN` list) to break generic UI anchoring.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "seed": {"type": "integer", "description": "Optional deterministic seed."},
+                "exclude_layout": {"type": "string", "description": "Optional baseline layout code to exclude."},
+                "exclude_surface": {"type": "string", "description": "Optional baseline surface code to exclude."}
+            }
+        }
+    })
+}
+
+fn describe_ui_craft_check() -> Value {
+    json!({
+        "name": UI_CRAFT_TOOL,
+        "description": "Score UI files (`0..=100`) and emit `#DIAG1` anti-slop findings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Relative or absolute UI file paths."},
+                "worktree": {"type": "string", "description": "Optional active worktree path."}
+            },
+            "required": ["paths"]
+        }
+    })
+}
+
+#[derive(Debug)]
+enum XPatchOpKind {
+    Replace { start: usize, end: usize, text: String },
+    InsertAfter { line: usize, text: String },
+    InsertBefore { line: usize, text: String },
+    Delete { start: usize, end: usize },
+}
+
+impl XPatchOpKind {
+    fn sort_key(&self) -> (usize, usize) {
+        match self {
+            Self::Replace { start, end, .. } => (*start, *end),
+            Self::Delete { start, end } => (*start, *end),
+            Self::InsertAfter { line, .. } => (*line, *line),
+            Self::InsertBefore { line, .. } => (*line, *line),
+        }
+    }
+
+    fn span(&self) -> (usize, usize) {
+        match self {
+            Self::Replace { start, end, .. } | Self::Delete { start, end } => (*start, *end),
+            Self::InsertAfter { line, .. } | Self::InsertBefore { line, .. } => (*line, *line),
+        }
+    }
+}
+
+fn handle_xpatch(
+    args: &Value,
+    socket: &Path,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+    wire: &mut SessionWireState,
+) -> Result<String, String> {
+    let raw_ops = args
+        .get("ops")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "`ops` must be a non-empty array of positional op tuples.".to_owned())?;
+    let verify_inline = args.get("v").and_then(Value::as_bool).unwrap_or(true);
+    let search_roots = ast_slice_roots(args, base_folders, active_worktrees)?;
+
+    // Cache file contents keyed by canonical path so multi-hunk edits validate atomically.
+    let mut files: HashMap<PathBuf, (PathBuf, String, String)> = HashMap::new();
+    let mut ops_by_file: HashMap<PathBuf, Vec<XPatchOpKind>> = HashMap::new();
+    let mut file_order: Vec<PathBuf> = Vec::new();
+
+    for (idx, op_val) in raw_ops.iter().enumerate() {
+        let arr = op_val
+            .as_array()
+            .ok_or_else(|| format!("op[{idx}] must be a positional array."))?;
+        let verb = arr
+            .first()
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("op[{idx}] missing opcode string."))?;
+        let raw_path = arr
+            .get(1)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("op[{idx}] missing target path."))?;
+
+        let (root, rel_path, content) = resolve_file_in_roots(raw_path, &search_roots)?;
+        let abs = std::fs::canonicalize(root.join(&rel_path)).unwrap_or_else(|_| root.join(&rel_path));
+        if !files.contains_key(&abs) {
+            files.insert(abs.clone(), (root, rel_path, content));
+            file_order.push(abs.clone());
+        }
+        let (_, rel_ref, content_ref) = &files[&abs];
+        let lines: Vec<&str> = content_ref.lines().collect();
+
+        let check_anchor = |raw_anchor: &str| -> Result<usize, String> {
+            let (ln, expected_h) = parse_hl_anchor(raw_anchor)?;
+            if ln == 0 || ln > lines.len() {
+                return Err(format!(
+                    "!DRIFT {rel_ref}:{ln} out_of_range (len={})\n{}",
+                    lines.len(),
+                    format_hl_window(rel_ref, &lines, ln.min(lines.len().max(1)))
+                ));
+            }
+            let actual_h = line_hash_str(lines[ln - 1]);
+            if actual_h != expected_h {
+                return Err(format!(
+                    "!DRIFT {rel_ref}:{ln} expected={expected_h} actual={actual_h}\n{}",
+                    format_hl_window(rel_ref, &lines, ln)
+                ));
+            }
+            Ok(ln)
+        };
+
+        let parsed = match verb {
+            "R" => {
+                let s_raw = arr.get(2).and_then(Value::as_str).ok_or("R requires start#h2")?;
+                let e_raw = arr.get(3).and_then(Value::as_str).ok_or("R requires end#h2")?;
+                let text = arr.get(4).and_then(Value::as_str).ok_or("R requires replacement text")?.to_owned();
+                let start = check_anchor(s_raw)?;
+                let end = check_anchor(e_raw)?;
+                if end < start {
+                    return Err(format!("op[{idx}] end line {end} < start line {start}"));
+                }
+                XPatchOpKind::Replace { start, end, text }
+            }
+            "I+" => {
+                let l_raw = arr.get(2).and_then(Value::as_str).ok_or("I+ requires line#h2")?;
+                let text = arr.get(3).and_then(Value::as_str).ok_or("I+ requires insert text")?.to_owned();
+                let line = check_anchor(l_raw)?;
+                XPatchOpKind::InsertAfter { line, text }
+            }
+            "I-" => {
+                let l_raw = arr.get(2).and_then(Value::as_str).ok_or("I- requires line#h2")?;
+                let text = arr.get(3).and_then(Value::as_str).ok_or("I- requires insert text")?.to_owned();
+                let line = check_anchor(l_raw)?;
+                XPatchOpKind::InsertBefore { line, text }
+            }
+            "D" => {
+                let s_raw = arr.get(2).and_then(Value::as_str).ok_or("D requires start#h2")?;
+                let e_raw = arr.get(3).and_then(Value::as_str).ok_or("D requires end#h2")?;
+                let start = check_anchor(s_raw)?;
+                let end = check_anchor(e_raw)?;
+                if end < start {
+                    return Err(format!("op[{idx}] end line {end} < start line {start}"));
+                }
+                XPatchOpKind::Delete { start, end }
+            }
+            other => return Err(format!("op[{idx}] unknown opcode {other:?} (use R|I+|I-|D)")),
+        };
+        ops_by_file.entry(abs).or_default().push(parsed);
+    }
+
+    // Apply edits bottom-to-top per file in memory first (reject overlaps).
+    let mut writes: Vec<(PathBuf, PathBuf, String, String)> = Vec::new();
+    for abs in &file_order {
+        let (root, rel, original) = &files[abs];
+        let had_trailing_nl = original.ends_with('\n');
+        let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();
+        let mut file_ops = ops_by_file.remove(abs).unwrap_or_default();
+        file_ops.sort_by_key(|op| std::cmp::Reverse(op.sort_key()));
+
+        let mut prev_start = usize::MAX;
+        for op in &file_ops {
+            let (s, e) = op.span();
+            if e >= prev_start {
+                return Err(format!("Overlapping xpatch ops in {rel} at lines {s}..={e}."));
+            }
+            prev_start = s;
+        }
+
+        for op in file_ops {
+            match op {
+                XPatchOpKind::Replace { start, end, text } => {
+                    let repl: Vec<String> = if text.is_empty() {
+                        Vec::new()
+                    } else {
+                        text.lines().map(str::to_owned).collect()
+                    };
+                    lines.splice((start - 1)..end, repl);
+                }
+                XPatchOpKind::InsertAfter { line, text } => {
+                    let ins: Vec<String> = text.lines().map(str::to_owned).collect();
+                    lines.splice(line..line, ins);
+                }
+                XPatchOpKind::InsertBefore { line, text } => {
+                    let ins: Vec<String> = text.lines().map(str::to_owned).collect();
+                    lines.splice((line - 1)..(line - 1), ins);
+                }
+                XPatchOpKind::Delete { start, end } => {
+                    lines.drain((start - 1)..end);
+                }
+            }
+        }
+        let mut updated = lines.join("\n");
+        if had_trailing_nl && !updated.is_empty() {
+            updated.push('\n');
+        }
+        writes.push((abs.clone(), root.clone(), rel.clone(), updated));
+    }
+
+    let mut summary_lines = Vec::new();
+    let mut edited_paths = Vec::new();
+    let mut verify_root: Option<PathBuf> = None;
+    for (abs, root, rel, updated) in writes {
+        std::fs::write(&abs, &updated)
+            .map_err(|e| format!("Failed writing {rel}: {e}"))?;
+        let hash10 = crate::spill_firewall::content_hash_10(&updated);
+        wire.invalidate_file(&abs);
+        crate::codebase_index::record_telemetry_access(&root, &rel, "edit", None, None);
+        let _ = send(socket, &Message::RefreshRepo { folder: root.clone() });
+        verify_root.get_or_insert(root);
+        edited_paths.push(abs);
+        summary_lines.push(format!("OK {rel} $B{hash10} ({}L)", updated.lines().count()));
+    }
+
+    if verify_inline && let Some(root) = verify_root {
+        let res = crate::shadow_verifier::verify_project_sync(&root, &edited_paths, &[], None);
+        match res.status {
+            crate::shadow_verifier::ShadowVerifyStatus::Passed => {
+                summary_lines.push(format!("V:OK({} {}ms)", res.check_name, res.duration_ms));
+            }
+            crate::shadow_verifier::ShadowVerifyStatus::NoOracle => {
+                summary_lines.push("V:NO_ORACLE".to_owned());
+            }
+            crate::shadow_verifier::ShadowVerifyStatus::InfraFault { summary } => {
+                summary_lines.push(format!("V:INFRA({summary})"));
+            }
+            crate::shadow_verifier::ShadowVerifyStatus::Failed { repair_prompt, .. } => {
+                summary_lines.push(format!("V:ERR\n{repair_prompt}"));
+            }
+        }
+    }
+
+    Ok(summary_lines.join("\n"))
+}
+
+fn handle_ui_dna(args: &Value) -> Result<String, String> {
+    let seed = args
+        .get("seed")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| crate::model::now_ms() as u64);
+    let excl_layout = args
+        .get("exclude_layout")
+        .and_then(Value::as_str)
+        .and_then(|s| {
+            crate::ui_creativity::LayoutAxis::ALL
+                .into_iter()
+                .find(|l| l.code() == s)
+        });
+    let excl_surface = args
+        .get("exclude_surface")
+        .and_then(Value::as_str)
+        .and_then(|s| {
+            crate::ui_creativity::SurfacePhysics::ALL
+                .into_iter()
+                .find(|p| p.code() == s)
+        });
+    Ok(crate::ui_creativity::sample_divergent_genome(seed, excl_layout, excl_surface).to_wire_block())
+}
+
+fn handle_ui_craft_check(
+    args: &Value,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<String, String> {
+    let paths_arr = args
+        .get("paths")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "`paths` must be a non-empty array of file paths.".to_owned())?;
+    let root = resolve_target_root(args, base_folders, active_worktrees)?;
+    let touched: Vec<PathBuf> = paths_arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| {
+            let p = Path::new(s);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            }
+        })
+        .collect();
+    let report = crate::ui_creativity::analyze_ui_craft(&root, &touched);
+    let mut lines = vec![format!(
+        "#UI_CRAFT score={}/100 files={} defects={}",
+        report.craft_score,
+        report.files_scanned,
+        report.defects.len()
+    )];
+    for d in &report.defects {
+        lines.push(
+            json!({
+                "f": d.file,
+                "l": d.line,
+                "c": d.rule,
+                "m": d.message,
+                "h": d.fix_hint,
+            })
+            .to_string(),
+        );
+    }
+    Ok(lines.join("\n"))
+}
 
 /// A report from a thread's agent: `folder` is the project folder, `worktree`
 /// the checkout it now works in, or `None` for the folder itself.
@@ -559,6 +982,10 @@ fn describe_get_machine_ir() -> Value {
                     "type": "integer",
                     "description": "Optional byte cap for the IR payload (default 24576, clamped to 2048..=65536)."
                 },
+                "format": {
+                    "type": "string",
+                    "description": "Optional IR wire format: 'ir1' (default) or 'ir2' (BPE-isolated typed/effect graph)."
+                },
                 "worktree": {
                     "type": "string",
                     "description": "Optional absolute path of a Git worktree of an open project folder."
@@ -589,12 +1016,25 @@ fn handle_get_machine_ir(
         .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
         .unwrap_or(24_576)
         .clamp(2_048, 65_536);
-    let out = crate::codebase_index::export_machine_ir_filtered(
-        &root,
-        path_prefix,
-        include_symbols,
-        Some(max_bytes),
-    )?;
+    let format = args
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("ir1");
+    let out = if format.eq_ignore_ascii_case("ir2") {
+        crate::codebase_index::export_machine_ir_v2(
+            &root,
+            path_prefix,
+            include_symbols,
+            Some(max_bytes),
+        )?
+    } else {
+        crate::codebase_index::export_machine_ir_filtered(
+            &root,
+            path_prefix,
+            include_symbols,
+            Some(max_bytes),
+        )?
+    };
     crate::codebase_index::record_telemetry_access(
         &root,
         path_prefix.unwrap_or("."),
@@ -934,6 +1374,17 @@ fn format_line_slice(
     end: usize,
     label: Option<&str>,
 ) -> String {
+    format_line_slice_mode(rel_path, lines, start, end, label, false)
+}
+
+fn format_line_slice_mode(
+    rel_path: &str,
+    lines: &[&str],
+    start: usize,
+    end: usize,
+    label: Option<&str>,
+    hashline: bool,
+) -> String {
     let total = lines.len();
     let clamped_end = end.min(start.saturating_add(AST_SLICE_MAX_LINES - 1)).min(total);
     let truncated = clamped_end < end.min(total);
@@ -947,7 +1398,11 @@ fn format_line_slice(
         if truncated { ", capped at 160 lines" } else { "" }
     )];
     for idx in (start - 1)..clamped_end {
-        out.push(format!("{}: {}", idx + 1, lines[idx]));
+        if hashline {
+            out.push(format!("{}#{}|{}", idx + 1, line_hash_str(lines[idx]), lines[idx]));
+        } else {
+            out.push(format!("{}: {}", idx + 1, lines[idx]));
+        }
     }
     out.join("\n")
 }
@@ -984,6 +1439,7 @@ fn handle_single_ast_slice(
     default_worktree: Option<&str>,
     base_folders: &[PathBuf],
     active_worktrees: &HashMap<PathBuf, PathBuf>,
+    wire: &mut SessionWireState,
 ) -> Result<String, String> {
     let raw_path = args
         .get("path")
@@ -1013,6 +1469,8 @@ fn handle_single_ast_slice(
         }
     }
     let (resolved_root, rel_path, content) = resolve_file_in_roots(raw_path, &search_roots)?;
+    let canon_file = std::fs::canonicalize(resolved_root.join(&rel_path))
+        .unwrap_or_else(|_| resolved_root.join(&rel_path));
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
 
@@ -1029,6 +1487,8 @@ fn handle_single_ast_slice(
         .get("end_line")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok());
+    let hashline = args.get("hashline").and_then(Value::as_bool).unwrap_or(false);
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
 
     crate::codebase_index::record_telemetry_access(
         &resolved_root,
@@ -1044,15 +1504,27 @@ fn handle_single_ast_slice(
         else {
             return Err(format!("Symbol {sym:?} not found in {rel_path}."));
         };
-        return Ok(format!(
-            "{rel_path} (symbol {sym}, lines {start}..={end} of {total_lines})\n{numbered}"
-        ));
+        let body = if hashline {
+            format_line_slice_mode(&rel_path, &lines, start, end, Some(sym), true)
+        } else {
+            format!("{rel_path} (symbol {sym}, lines {start}..={end} of {total_lines})\n{numbered}")
+        };
+        let range_key = format!("sym:{sym}:hl={hashline}");
+        if let Some(receipt) = wire.check_or_record(&canon_file, &range_key, &rel_path, &body, force) {
+            return Ok(receipt);
+        }
+        return Ok(body);
     }
 
     if start_line.is_none() && end_line.is_none() {
-        return Ok(crate::codebase_index::extract_numbered_outline(
-            &rel_path, &content,
-        ));
+        let mut body = crate::codebase_index::extract_numbered_outline(&rel_path, &content);
+        if let Some(ego) = crate::codebase_index::ego_graph_header(&resolved_root, &rel_path) {
+            body = format!("{ego}\n{body}");
+        }
+        if let Some(receipt) = wire.check_or_record(&canon_file, "outline", &rel_path, &body, force) {
+            return Ok(receipt);
+        }
+        return Ok(body);
     }
 
     if total_lines == 0 {
@@ -1072,13 +1544,19 @@ fn handle_single_ast_slice(
             "end_line ({end}) must be >= start_line ({start})."
         ));
     }
-    Ok(format_line_slice(&rel_path, &lines, start, end, None))
+    let body = format_line_slice_mode(&rel_path, &lines, start, end, None, hashline);
+    let range_key = format!("{start}..={end}:hl={hashline}");
+    if let Some(receipt) = wire.check_or_record(&canon_file, &range_key, &rel_path, &body, force) {
+        return Ok(receipt);
+    }
+    Ok(body)
 }
 
 fn handle_ast_slice(
     args: &Value,
     base_folders: &[PathBuf],
     active_worktrees: &HashMap<PathBuf, PathBuf>,
+    wire: &mut SessionWireState,
 ) -> Result<String, String> {
     if let Some(items) = args.get("slices").and_then(Value::as_array) {
         if items.is_empty() {
@@ -1099,7 +1577,7 @@ fn handle_ast_slice(
                 .get("path")
                 .and_then(Value::as_str)
                 .unwrap_or("<missing path>");
-            let block = match handle_single_ast_slice(item, default_wt, base_folders, active_worktrees) {
+            let block = match handle_single_ast_slice(item, default_wt, base_folders, active_worktrees, wire) {
                 Ok(text) => format!("=== [{}/{}] {label} ===\n{text}\n", i + 1, take),
                 Err(err) => format!("=== [{}/{}] {label} [error] ===\n{err}\n", i + 1, take),
             };
@@ -1121,7 +1599,7 @@ fn handle_ast_slice(
         return Ok(out);
     }
 
-    handle_single_ast_slice(args, None, base_folders, active_worktrees)
+    handle_single_ast_slice(args, None, base_folders, active_worktrees, wire)
 }
 
 fn handle_read_spill(args: &Value) -> Result<String, String> {
@@ -1168,6 +1646,27 @@ fn handle_with_options(
     active_worktrees: &mut HashMap<PathBuf, PathBuf>,
     indexer_enabled: bool,
 ) -> Option<Value> {
+    let mut wire = SessionWireState::default();
+    handle_with_wire_state(
+        message,
+        socket,
+        thread,
+        folders,
+        active_worktrees,
+        &mut wire,
+        indexer_enabled,
+    )
+}
+
+fn handle_with_wire_state(
+    message: &Value,
+    socket: &Path,
+    thread: usize,
+    folders: &[PathBuf],
+    active_worktrees: &mut HashMap<PathBuf, PathBuf>,
+    wire: &mut SessionWireState,
+    indexer_enabled: bool,
+) -> Option<Value> {
     let id = message.get("id")?.clone();
     let method = message["method"].as_str().unwrap_or_default();
     let result = match method {
@@ -1178,9 +1677,11 @@ fn handle_with_options(
         }),
         "ping" => json!({}),
         "tools/list" => {
-            let mut tools = vec![describe_title()];
+            let mut tools = vec![describe_title(), describe_ui_dna()];
             if !folders.is_empty() {
                 tools.push(describe());
+                tools.push(describe_xpatch());
+                tools.push(describe_ui_craft_check());
                 tools.extend(describe_prototypes());
                 if indexer_enabled {
                     tools.push(describe_query_codebase());
@@ -1217,13 +1718,32 @@ fn handle_with_options(
         }
         "tools/call" if message["params"]["name"] == AST_SLICE_TOOL => {
             let outcome =
-                handle_ast_slice(&message["params"]["arguments"], folders, active_worktrees);
+                handle_ast_slice(&message["params"]["arguments"], folders, active_worktrees, wire);
+            tool_result_spilled(outcome)
+        }
+        "tools/call" if message["params"]["name"] == XPATCH_TOOL => {
+            let outcome = handle_xpatch(
+                &message["params"]["arguments"],
+                socket,
+                folders,
+                active_worktrees,
+                wire,
+            );
+            tool_result(outcome)
+        }
+        "tools/call" if message["params"]["name"] == UI_DNA_TOOL => {
+            let outcome = handle_ui_dna(&message["params"]["arguments"]);
+            tool_result(outcome)
+        }
+        "tools/call" if message["params"]["name"] == UI_CRAFT_TOOL => {
+            let outcome =
+                handle_ui_craft_check(&message["params"]["arguments"], folders, active_worktrees);
             tool_result(outcome)
         }
         "tools/call" if message["params"]["name"] == REVIEW_CONTEXT_TOOL => {
             let outcome =
                 handle_review_context(&message["params"]["arguments"], folders, active_worktrees);
-            tool_result(outcome)
+            tool_result_spilled(outcome)
         }
         "tools/call" if message["params"]["name"] == READ_SPILL_TOOL => {
             let outcome = handle_read_spill(&message["params"]["arguments"]);
@@ -1232,22 +1752,22 @@ fn handle_with_options(
         "tools/call" if message["params"]["name"] == QUERY_CODEBASE_TOOL => {
             let outcome =
                 handle_query_codebase(&message["params"]["arguments"], folders, active_worktrees);
-            tool_result(outcome)
+            tool_result_spilled(outcome)
         }
         "tools/call" if message["params"]["name"] == QUERY_INDEX_SQL_TOOL => {
             let outcome =
                 handle_query_index_sql(&message["params"]["arguments"], folders, active_worktrees);
-            tool_result(outcome)
+            tool_result_spilled(outcome)
         }
         "tools/call" if message["params"]["name"] == GET_MACHINE_IR_TOOL => {
             let outcome =
                 handle_get_machine_ir(&message["params"]["arguments"], folders, active_worktrees);
-            tool_result(outcome)
+            tool_result_spilled(outcome)
         }
         "tools/call" if message["params"]["name"] == SLICE_BYTES_TOOL => {
             let outcome =
                 handle_slice_bytes(&message["params"]["arguments"], folders, active_worktrees);
-            tool_result(outcome)
+            tool_result_spilled(outcome)
         }
         "tools/call"
             if message["params"]["name"]
@@ -1345,6 +1865,17 @@ fn tool_result(outcome: Result<String, String>) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": error})
 }
 
+fn tool_result_spilled(outcome: Result<String, String>) -> Value {
+    let outcome = outcome.map(|text| {
+        if std::env::var("CHAT_SPILL_FIREWALL").as_deref() == Ok("0") {
+            text
+        } else {
+            crate::spill_firewall::spill_if_large_with_threshold("chat_tool", &text, 16_384)
+        }
+    });
+    tool_result(outcome)
+}
+
 /// Run as the tool server: `FLAG [--no-codebase-indexer] socket thread folder…`, MCP over stdio.
 pub fn serve(args: &[String]) {
     let (indexer_enabled, rest) = match args.first().map(String::as_str) {
@@ -1358,18 +1889,20 @@ pub fn serve(args: &[String]) {
     };
     let folders: Vec<PathBuf> = rest[2..].iter().map(PathBuf::from).collect();
     let mut active_worktrees = HashMap::new();
+    let mut wire = SessionWireState::default();
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(reply) = handle_with_options(
+        if let Some(reply) = handle_with_wire_state(
             &message,
             Path::new(socket),
             thread,
             &folders,
             &mut active_worktrees,
+            &mut wire,
             indexer_enabled,
         ) {
             let _ = writeln!(out, "{reply}");
@@ -1471,7 +2004,10 @@ mod tests {
             names,
             [
                 TITLE_TOOL,
+                UI_DNA_TOOL,
                 TOOL,
+                XPATCH_TOOL,
+                UI_CRAFT_TOOL,
                 PROTOTYPE_CREATE_TOOL,
                 PROTOTYPE_OPEN_TOOL,
                 QUERY_CODEBASE_TOOL,
@@ -1499,7 +2035,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(bare["result"]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(bare["result"]["tools"].as_array().unwrap().len(), 3);
         let call = handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": TOOL, "arguments": {}}}), Path::new("/nope"), 1, &folders).unwrap();
         assert_eq!(call["result"]["isError"], true);
         let call = handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": TITLE_TOOL, "arguments": {"title": "  "}}}), Path::new("/nope"), 1, &folders).unwrap();
@@ -2386,6 +2922,81 @@ mod tests {
         assert!(rev_text.contains("[NEW] src/ledger.rs"));
         assert!(rev_text.contains("tests/billing_test.rs"));
         assert!(rev_text.contains("L1:"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wire_304_dedup_xpatch_drift_and_ui_creativity_tools() {
+        let root = std::env::temp_dir().join(format!("chat-wt-wave2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/demo.rs");
+        let original = "fn alpha() {\n    let x = 1;\n    let y = x + 1;\n}\n";
+        std::fs::write(&file, original).unwrap();
+        let h2 = line_hash_str("    let x = 1;");
+
+        let sock = root.join("unused.sock");
+        let folders = vec![root.clone()];
+        let mut active_wt = HashMap::new();
+        let mut wire = SessionWireState::default();
+
+        // First read with hashline returns `#HL1` anchors.
+        let r1 = handle_with_wire_state(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":AST_SLICE_TOOL,"arguments":{"path":"src/demo.rs","start_line":1,"end_line":4,"hashline":true}}}),
+            &sock, 1, &folders, &mut active_wt, &mut wire, true,
+        ).unwrap();
+        let t1 = r1["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(t1.contains(&format!("2#{h2}|    let x = 1;")));
+
+        // Second identical read emits compact `=304` receipt.
+        let r2 = handle_with_wire_state(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":AST_SLICE_TOOL,"arguments":{"path":"src/demo.rs","start_line":1,"end_line":4,"hashline":true}}}),
+            &sock, 1, &folders, &mut active_wt, &mut wire, true,
+        ).unwrap();
+        assert!(r2["result"]["content"][0]["text"].as_str().unwrap().starts_with("=304 cas_"));
+
+        // Mismatched hash aborts atomically and emits `!DRIFT` + `#HL1` window.
+        let drift = handle_with_wire_state(
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":XPATCH_TOOL,"arguments":{"v":false,"ops":[["R","src/demo.rs","2#ZZ","2#ZZ","    let x = 99;"]]}}}),
+            &sock, 1, &folders, &mut active_wt, &mut wire, true,
+        ).unwrap();
+        assert_eq!(drift["result"]["isError"], true);
+        let dt = drift["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(dt.contains("!DRIFT src/demo.rs:2"));
+        assert!(dt.contains(&format!("2#{h2}|    let x = 1;")));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        // Matching hash patches cleanly and invalidates `=304` cache.
+        let ok = handle_with_wire_state(
+            &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":XPATCH_TOOL,"arguments":{"v":false,"ops":[["R","src/demo.rs",&format!("2#{h2}"),&format!("2#{h2}"),"    let x = 42;"]]}}}),
+            &sock, 1, &folders, &mut active_wt, &mut wire, true,
+        ).unwrap();
+        assert_eq!(ok["result"]["isError"], false);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("let x = 42;"));
+
+        let r3 = handle_with_wire_state(
+            &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":AST_SLICE_TOOL,"arguments":{"path":"src/demo.rs","start_line":1,"end_line":4,"hashline":true}}}),
+            &sock, 1, &folders, &mut active_wt, &mut wire, true,
+        ).unwrap();
+        assert!(r3["result"]["content"][0]["text"].as_str().unwrap().contains("let x = 42;"));
+
+        // `ui_dna` and `ui_craft_check` tools respond with machine wire output.
+        let dna = handle_with_wire_state(
+            &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":UI_DNA_TOOL,"arguments":{"seed":7,"exclude_layout":"asymmetric_bento"}}}),
+            &sock, 1, &folders, &mut active_wt, &mut wire, true,
+        ).unwrap();
+        assert!(dna["result"]["content"][0]["text"].as_str().unwrap().starts_with("#UI_DNA/1"));
+
+        let html = root.join("slop.html");
+        std::fs::write(&html, "<style>.a { background: linear-gradient(#6366f1, #8b5cf6); }</style>").unwrap();
+        let craft = handle_with_wire_state(
+            &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":UI_CRAFT_TOOL,"arguments":{"paths":["slop.html"]}}}),
+            &sock, 1, &folders, &mut active_wt, &mut wire, true,
+        ).unwrap();
+        let ct = craft["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(ct.starts_with("#UI_CRAFT score="));
+        assert!(ct.contains("slop/generic-gradient"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

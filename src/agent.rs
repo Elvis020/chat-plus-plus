@@ -10,8 +10,9 @@ use agent_client_protocol::{
         schema::{
             CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
             ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
-            ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema, EnvVariable, MultiSelectItems, McpServer, McpServerStdio, Implementation, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-            PermissionOptionKind, PlanEntryStatus, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+            ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema, EnvVariable,
+            FileSystemCapabilities, MultiSelectItems, McpServer, McpServerStdio, Implementation, InitializeRequest, LoadSessionRequest, NewSessionRequest,
+            PermissionOptionKind, PlanEntryStatus, PromptRequest, ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
             RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
             SessionConfigOptionCategory, SessionConfigSelectOptions, SessionModeState, SessionNotification,
             SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent, ImageContent,
@@ -1318,14 +1319,16 @@ fn project_priming_text(
     root: &Path,
     extra: &[PathBuf],
     options: &LaunchOptions,
-    is_fresh_thread: bool,
+    _is_fresh_thread: bool,
 ) -> (Option<String>, Option<String>) {
     if options.measurement_read_only {
         return (None, None);
     }
     let codebase_index = codebase_index_session_text(root, options);
     let tier1_playbook = crate::store::tier1_snapshot_for_project(root);
-    let context_pack = if codebase_index.is_none() && is_fresh_thread {
+    // Emit the same context_pack prefix on resumed sessions as fresh threads
+    // so upstream KV-cache prefix reuse survives session resume.
+    let context_pack = if codebase_index.is_none() {
         let pack = crate::context_pack::cached_context_pack(root);
         (!pack.summary.trim().is_empty()).then(|| format!("Project context pack:\n{}", pack.summary))
     } else {
@@ -1558,6 +1561,104 @@ fn build_mcp_servers(
     servers
 }
 
+/// Per-connection cache for ACP `fs/read_text_file` LARGER-on-Read interception
+/// and `=304` repeat-read deduplication.
+#[derive(Default)]
+struct AcpReadInterceptState {
+    seen: HashMap<(PathBuf, Option<u32>, Option<u32>), (String, usize)>,
+    seq: usize,
+}
+
+fn handle_acp_read_text_file(
+    root: &Path,
+    extra: &[PathBuf],
+    req: &ReadTextFileRequest,
+    state: &Mutex<AcpReadInterceptState>,
+) -> Result<String, String> {
+    let abs = if req.path.is_absolute() {
+        req.path.clone()
+    } else {
+        root.join(&req.path)
+    };
+    let rel = abs
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| abs.to_string_lossy().replace('\\', "/"));
+
+    if !abs.is_file() {
+        if let Some(crate::rule_engine::ActionOpcode::ShortCircuitMissingPath { alternatives }) =
+            crate::rule_engine::evaluate_missing_path_rule(root, &rel)
+        {
+            if alternatives.is_empty() {
+                return Err(format!("File not found: {rel} (no repo guidance docs found)."));
+            }
+            return Err(format!(
+                "File not found: {rel}. Existing guidance docs: {}",
+                alternatives.join(", ")
+            ));
+        }
+        return Err(format!("File not found: {}", abs.display()));
+    }
+
+    let in_allowed_root = {
+        let canon_abs = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+        std::iter::once(root)
+            .chain(extra.iter().map(PathBuf::as_path))
+            .any(|r| {
+                let cr = std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
+                canon_abs.starts_with(&cr)
+            })
+    };
+    let text = std::fs::read_to_string(&abs)
+        .map_err(|e| format!("Failed reading {}: {e}", abs.display()))?;
+    if in_allowed_root && abs.starts_with(root) {
+        crate::codebase_index::record_telemetry_access(root, &rel, "read", None, None);
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    let is_wide_request = req.line.is_none() && req.limit.is_none_or(|l| l > 140);
+    let body = if in_allowed_root && is_wide_request && lines.len() > 220 {
+        let mut outline = crate::codebase_index::extract_numbered_outline(&rel, &text);
+        if let Some(ego) = crate::codebase_index::ego_graph_header(root, &rel) {
+            outline = format!("{ego}\n{outline}");
+        }
+        format!(
+            "{outline}\n@HINT file has {} lines; pass line+limit<=140 for exact body slice",
+            lines.len()
+        )
+    } else if req.line.is_some() || req.limit.is_some() {
+        let start = req.line.unwrap_or(1).max(1) as usize;
+        if start > lines.len() && !lines.is_empty() {
+            return Err(format!("line={start} exceeds {rel} ({} lines)", lines.len()));
+        }
+        let take = req.limit.unwrap_or(lines.len() as u32) as usize;
+        let end = start.saturating_add(take.saturating_sub(1)).min(lines.len());
+        if lines.is_empty() {
+            String::new()
+        } else {
+            lines[(start - 1)..end].join("\n")
+        }
+    } else {
+        text
+    };
+
+    let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+    let hash10 = crate::spill_firewall::content_hash_10(&body);
+    let key = (canon, req.line, req.limit);
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((prev_hash, prev_seq)) = guard.seen.get(&key)
+        && prev_hash == &hash10
+    {
+        return Ok(format!(
+            "=304 cas_{hash10} {rel} unchanged_since=#{prev_seq} (in-window)"
+        ));
+    }
+    guard.seq = guard.seq.saturating_add(1);
+    let seq = guard.seq;
+    guard.seen.insert(key, (hash10, seq));
+    Ok(body)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     spec: AgentSpec,
@@ -1579,6 +1680,18 @@ async fn run(
     if let Some(dir) = ztk_bin.as_deref().and_then(Path::parent) {
         path = Some(ensure_dir_in_path(path, dir));
     }
+    let orig_path_for_shim = path.clone();
+    let enable_machine_shim = std::env::var("CHAT_MACHINE_WIRE").as_deref() == Ok("1")
+        || (options.ztk_compression && ztk_bin.is_none());
+    let shim_dir = if enable_machine_shim
+        && let Ok(exe) = std::env::current_exe()
+        && let Ok(dir) = crate::wire_shim::ensure_shims_dir(&exe)
+    {
+        path = Some(ensure_dir_in_path(path, &dir));
+        Some(dir)
+    } else {
+        None
+    };
     // Found here rather than at spawn, so a missing command is named along with
     // where it was looked for instead of surfacing as a bare "os error 2".
     let (command, args) = match resolve_agent_launch(&spec, path.as_deref()) {
@@ -1590,6 +1703,11 @@ async fn run(
     let mut config = AcpAgentConfig::new(command).args(args);
     if let Some(ref path) = path {
         config = config.env("PATH", path);
+    }
+    if shim_dir.is_some()
+        && let Some(ref orig_path) = orig_path_for_shim
+    {
+        config = config.env(crate::wire_shim::REAL_PATH_ENV, orig_path);
     }
     // Claude Code leaves its task-list tools out for newer models unless asked;
     // the adapter turns those tools into the plan shown in the Context panel.
@@ -1663,6 +1781,10 @@ async fn run(
     // And questions, likewise; both share one run of ids.
     let asking = Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU64::new(0));
+    let fs_intercept_enabled = std::env::var("CHAT_ACP_FS_INTERCEPT").as_deref() != Ok("0");
+    let read_state = Arc::new(Mutex::new(AcpReadInterceptState::default()));
+    let fs_root = cwd.clone();
+    let fs_extra = extra.clone();
     // Loading a session replays it as updates; the transcript is already on
     // screen, so those are dropped until the load answers.
     let replaying = Arc::new(AtomicBool::new(false));
@@ -1779,16 +1901,38 @@ async fn run(
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_request(
+            {
+                let (fs_root, fs_extra, read_state) =
+                    (fs_root.clone(), fs_extra.clone(), read_state.clone());
+                async move |request: ReadTextFileRequest, responder, _cx| {
+                    match handle_acp_read_text_file(&fs_root, &fs_extra, &request, &read_state) {
+                        Ok(content) => {
+                            let _ = responder.respond(ReadTextFileResponse::new(content));
+                        }
+                        Err(err) => {
+                            let _ = responder.respond_with_error(
+                                agent_client_protocol::Error::new(ErrorCode::INVALID_PARAMS, err),
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
+            let mut caps = ClientCapabilities::new()
+                .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
+            if fs_intercept_enabled {
+                caps = caps.fs(FileSystemCapabilities::new().read_text_file(true));
+            }
             let ready = connection
                 .send_request(
                     InitializeRequest::new(ProtocolVersion::V1)
                         .client_info(Implementation::new("chat", env!("CARGO_PKG_VERSION")))
                         // Forms are how the agent asks questions (Claude's AskUserQuestion).
-                        .client_capabilities(
-                            ClientCapabilities::new()
-                                .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new())),
-                        ),
+                        .client_capabilities(caps),
                 )
                 .block_task()
                 .await?;
@@ -4273,5 +4417,46 @@ mod tests {
         assert!(matches!(ready, Some(Event::Ready { .. })), "{ready:?}");
         assert!(!cache.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acp_read_intercept_returns_outline_on_wide_file_dedups_and_short_circuits_missing_docs() {
+        let dir = std::env::temp_dir().join(format!("chat-acp-fs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("README.md"), "# Demo\n").unwrap();
+
+        let mut big = String::from("pub fn big_entry() {}\n");
+        for i in 1..=260 {
+            big.push_str(&format!("fn helper_{i}() -> usize {{ {i} }}\n"));
+        }
+        std::fs::write(dir.join("src/big.rs"), &big).unwrap();
+
+        let state = Mutex::new(AcpReadInterceptState::default());
+
+        // Missing AGENTS.md short-circuits with existing README.md alternative.
+        let req_missing = ReadTextFileRequest::new("s1", dir.join("AGENTS.md"));
+        let err = handle_acp_read_text_file(&dir, &[], &req_missing, &state).unwrap_err();
+        assert!(err.contains("README.md"), "expected alternative doc hint: {err}");
+
+        // Wide unbounded read of >220L file returns outline + @HINT.
+        let req_wide = ReadTextFileRequest::new("s1", dir.join("src/big.rs"));
+        let wide = handle_acp_read_text_file(&dir, &[], &req_wide, &state).unwrap();
+        assert!(wide.contains("@HINT file has 261 lines"));
+
+        // Second identical wide read returns compact `=304` receipt.
+        let wide2 = handle_acp_read_text_file(&dir, &[], &req_wide, &state).unwrap();
+        assert!(wide2.starts_with("=304 cas_"));
+
+        // Narrow read returns exact requested lines.
+        let req_narrow = ReadTextFileRequest::new("s1", dir.join("src/big.rs"))
+            .line(1)
+            .limit(3);
+        let narrow = handle_acp_read_text_file(&dir, &[], &req_narrow, &state).unwrap();
+        assert!(narrow.contains("pub fn big_entry()"));
+        assert!(narrow.contains("fn helper_1()"));
+        assert!(!narrow.contains("fn helper_50()"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

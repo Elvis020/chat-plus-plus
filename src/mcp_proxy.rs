@@ -293,7 +293,7 @@ fn extract_tool_text(result: &Value) -> String {
             return parts.join("\n");
         }
     }
-    serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
+    serde_json::to_string(result).unwrap_or_else(|_| result.to_string())
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -587,7 +587,7 @@ pub fn handle(message: &Value, state: &mut ProxyState) -> Option<Value> {
                     let text = if entries.is_empty() {
                         "No matching tools found.".to_owned()
                     } else {
-                        serde_json::to_string_pretty(&entries)
+                        serde_json::to_string(&entries)
                             .unwrap_or_else(|_| format!("{entries:?}"))
                     };
                     tool_result(maybe_spill("discover_tools", text), false)

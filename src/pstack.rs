@@ -175,6 +175,62 @@ fn format_plan_summary(plan: &PlanSpec) -> String {
     lines.join("\n")
 }
 
+/// Partition `target_files` into deterministic connected components using the
+/// project's indexed import/mod edge graph so disjoint components can execute
+/// in parallel worktrees without edit conflicts.
+pub fn partition_target_components(root: &Path, target_files: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    if target_files.is_empty() {
+        return Vec::new();
+    }
+    let norm = |p: &Path| -> String {
+        p.strip_prefix(root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let norms: Vec<String> = target_files.iter().map(|p| norm(p)).collect();
+    let idx_by_norm: HashMap<String, usize> = norms
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), i))
+        .collect();
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); target_files.len()];
+    for (src, dst) in crate::codebase_index::load_file_edges(root) {
+        if let (Some(&a), Some(&b)) = (idx_by_norm.get(&src), idx_by_norm.get(&dst))
+            && a != b
+        {
+            adj[a].push(b);
+            adj[b].push(a);
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut components = Vec::new();
+    for start in 0..target_files.len() {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut q = VecDeque::new();
+        q.push_back(start);
+        let mut comp = vec![target_files[start].clone()];
+        while let Some(u) = q.pop_front() {
+            for &v in &adj[u] {
+                if visited.insert(v) {
+                    q.push_back(v);
+                    comp.push(target_files[v].clone());
+                }
+            }
+        }
+        comp.sort();
+        components.push(comp);
+    }
+    components.sort_by(|a, b| a.first().cmp(&b.first()));
+    components
+}
+
 /// Extract a JSON `PlanSpec` from a ```json fenced block or raw JSON object in agent output.
 pub fn parse_plan_spec(text: &str) -> Option<PlanSpec> {
     for block in fenced_json_blocks(text) {
@@ -744,6 +800,38 @@ Here is the exploration plan:
         assert!(!polish_for_project.contains("Project context:"));
         assert!(!polish_for_project.contains("PACK_MARKER"));
         assert!(polish_for_project.contains("fresh-context read-only review"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partition_target_components_groups_connected_edges_and_separates_disjoint() {
+        let dir = std::env::temp_dir().join(format!("chat-pstack-dag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".codebase-indexer")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "use crate::b;\npub fn a() {}\n").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(dir.join("src/isolated.rs"), "pub fn iso() {}\n").unwrap();
+
+        let _ = crate::codebase_index::sync_index_db(&dir);
+        let comps = super::partition_target_components(
+            &dir,
+            &[
+                std::path::PathBuf::from("src/a.rs"),
+                std::path::PathBuf::from("src/b.rs"),
+                std::path::PathBuf::from("src/isolated.rs"),
+            ],
+        );
+        assert_eq!(comps.len(), 2, "expected {{a,b}} and {{isolated}}, got {comps:?}");
+        assert_eq!(
+            comps[0],
+            vec![
+                std::path::PathBuf::from("src/a.rs"),
+                std::path::PathBuf::from("src/b.rs")
+            ]
+        );
+        assert_eq!(comps[1], vec![std::path::PathBuf::from("src/isolated.rs")]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

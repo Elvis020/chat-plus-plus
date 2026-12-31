@@ -27,6 +27,12 @@ pub enum ShadowVerifyStatus {
         summary: String,
         repair_prompt: String,
     },
+    /// No applicable compiler/linter/UI oracle exists for this repo or touched files.
+    NoOracle,
+    /// The oracle itself failed to run (missing binary, spawn error, or lock timeout).
+    InfraFault {
+        summary: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +44,13 @@ pub struct ShadowVerifyResult {
 }
 
 const CARGO_ARGS: &[&str] = &["check", "--offline", "--quiet"];
+const CARGO_TAURI_ARGS: &[&str] = &[
+    "check",
+    "--offline",
+    "--quiet",
+    "--manifest-path",
+    "src-tauri/Cargo.toml",
+];
 const LOCAL_TSC_ARGS: &[&str] = &["--noEmit"];
 const TSC_ARGS: &[&str] = &["--no-install", "tsc", "--noEmit"];
 const GO_ARGS: &[&str] = &["vet", "./..."];
@@ -50,6 +63,9 @@ pub fn detect_fast_check_command(
     if root.join("Cargo.toml").is_file() {
         return Some(("cargo", CARGO_ARGS));
     }
+    if root.join("src-tauri/Cargo.toml").is_file() {
+        return Some(("cargo", CARGO_TAURI_ARGS));
+    }
     if root.join("tsconfig.json").is_file() {
         if root.join("node_modules/.bin/tsc").is_file() {
             return Some(("./node_modules/.bin/tsc", LOCAL_TSC_ARGS));
@@ -60,6 +76,104 @@ pub fn detect_fast_check_command(
         return Some(("go", GO_ARGS));
     }
     None
+}
+
+/// Detect lightweight per-file syntax checks when a repo has no project-level
+/// compiler manifest (covers Python and vanilla JS/MJS repos).
+fn touched_syntax_checks(
+    root: &Path,
+    touched_files: &[PathBuf],
+) -> Vec<(&'static str, Vec<String>)> {
+    let mut py_files = Vec::new();
+    let mut js_files = Vec::new();
+    for path in touched_files {
+        let abs = if path.is_absolute() {
+            path.clone()
+        } else {
+            root.join(path)
+        };
+        if !abs.is_file() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path.as_path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        match abs.extension().and_then(|e| e.to_str()) {
+            Some("py") if py_files.len() < 12 => py_files.push(rel),
+            Some("js" | "mjs" | "cjs") if js_files.len() < 8 => js_files.push(rel),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if !py_files.is_empty() {
+        let mut args = vec!["-m".to_string(), "py_compile".to_string()];
+        args.extend(py_files);
+        out.push(("python3", args));
+    }
+    for file in js_files {
+        out.push(("node", vec!["--check".to_string(), file]));
+    }
+    out
+}
+
+/// Compute a 2-char base64url content hash for a trimmed line (`#HL1` anchor).
+fn line_hash_2(line: &str) -> [char; 2] {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in line.trim().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    [
+        ALPHABET[((h >> 6) & 63) as usize] as char,
+        ALPHABET[(h & 63) as usize] as char,
+    ]
+}
+
+fn format_diag_tuple(line: &str) -> String {
+    let trimmed = line.trim();
+    if let Some((file, line_no)) = has_file_line_ref(trimmed) {
+        let code = if let Some(idx) = trimmed.find('[')
+            && let Some(end) = trimmed[idx + 1..].find(']')
+        {
+            &trimmed[idx + 1..idx + 1 + end]
+        } else {
+            "err"
+        };
+        serde_json::json!({
+            "f": file,
+            "l": line_no,
+            "c": code,
+            "m": trimmed,
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "c": "diag",
+            "m": trimmed,
+        })
+        .to_string()
+    }
+}
+
+fn hash_slice_lines(snippet: &str) -> String {
+    snippet
+        .lines()
+        .map(|raw| {
+            if let Some((num, rest)) = raw.split_once(": ")
+                && num.chars().all(|c| c.is_ascii_digit())
+            {
+                let h = line_hash_2(rest);
+                format!("{num}#{}{}|{rest}", h[0], h[1])
+            } else {
+                raw.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn spawn_capped_reader<R: Read + Send + 'static>(
@@ -553,13 +667,34 @@ fn build_failure_result(
         summary.push_str(&format!(" · Covering tests: {}", covering_tests.join(", ")));
     }
 
-    let mut prompt = format!("Fix {check_name} failures:\n{}", failing_lines.join("\n"));
+    let mut prompt = format!(
+        "#DIAG1 orc={} n={error_count}\n",
+        check_name.replace(' ', "_")
+    );
+    for line in &failing_lines {
+        prompt.push_str(&format_diag_tuple(line));
+        prompt.push('\n');
+    }
     if !covering_tests.is_empty() {
-        prompt.push_str(&format!("\nCovering tests: {}", covering_tests.join(", ")));
+        prompt.push_str(&format!("@T={}\n", covering_tests.join(",")));
+    }
+    if let Some(first) = failing_lines.first() {
+        let code = if let Some(idx) = first.find('[')
+            && let Some(end) = first[idx + 1..].find(']')
+        {
+            &first[idx + 1..idx + 1 + end]
+        } else {
+            "diag"
+        };
+        let sig = crate::rule_engine::canonical_diag_fingerprint(&check_name, code, first);
+        if let Some(entry) = crate::rule_engine::lookup_fix_delta_from_db(root, &sig) {
+            prompt.push_str(&crate::rule_engine::format_prior_delta_hint(&entry));
+            prompt.push('\n');
+        }
     }
     if let Some(ctx) = ast_context_for_failures(root, &failing_lines, touched_files) {
-        prompt.push_str("\n\n");
-        prompt.push_str(&ctx);
+        prompt.push_str("@CTX\n");
+        prompt.push_str(&hash_slice_lines(&ctx));
     }
     let repair_prompt = crate::context_pack::truncate_utf8(&prompt, MAX_REPAIR_PROMPT_BYTES).to_string();
 
@@ -624,8 +759,11 @@ pub fn verify_project_sync_with_ui_lint(
 
     let mut combined_output = String::new();
     let mut command_failed = false;
+    let mut checks_run = 0usize;
+    let mut infra_fault: Option<String> = None;
 
     if let Some((cmd, args)) = detected {
+        checks_run += 1;
         match run_command_bounded(root, cmd, args) {
             Ok((true, _)) => {}
             Ok((false, out)) => {
@@ -633,13 +771,41 @@ pub fn verify_project_sync_with_ui_lint(
                 combined_output.push_str(&out);
             }
             Err(err_out) => {
-                command_failed = true;
-                combined_output.push_str(&err_out);
+                infra_fault.get_or_insert(err_out);
+            }
+        }
+    } else {
+        for (cmd, owned_args) in touched_syntax_checks(root, touched_files) {
+            let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+            let label = if cmd == "python3" {
+                "python3 -m py_compile"
+            } else {
+                "node --check"
+            };
+            if check_name == "diagnostics" {
+                check_name = label.to_string();
+            } else if !check_name.contains(label) {
+                check_name.push_str(&format!(" + {label}"));
+            }
+            checks_run += 1;
+            match run_command_bounded(root, cmd, &arg_refs) {
+                Ok((true, _)) => {}
+                Ok((false, out)) => {
+                    command_failed = true;
+                    if !combined_output.is_empty() {
+                        combined_output.push('\n');
+                    }
+                    combined_output.push_str(&out);
+                }
+                Err(err_out) => {
+                    infra_fault.get_or_insert(err_out);
+                }
             }
         }
     }
 
     if let Some((cmd, args)) = web_linter {
+        checks_run += 1;
         match run_command_bounded(root, cmd, args) {
             Ok((true, _)) => {}
             Ok((false, out)) => {
@@ -650,16 +816,25 @@ pub fn verify_project_sync_with_ui_lint(
                 combined_output.push_str(&out);
             }
             Err(err_out) => {
-                command_failed = true;
-                if !combined_output.is_empty() {
-                    combined_output.push('\n');
-                }
-                combined_output.push_str(&err_out);
+                infra_fault.get_or_insert(err_out);
             }
         }
     }
 
     let ui_findings = crate::ui_lint::lint_touched_files(root, touched_files, ui_lint_tier);
+    let ui_lint_applicable = ui_lint_tier != crate::ui_lint::UiLintTier::Off
+        && touched_files.iter().any(|p| {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(p.as_path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel.starts_with("src/workspace/") && rel.ends_with(".rs"))
+                || (rel.contains(".chat/canvases/") && rel.ends_with(".html"))
+        });
+    if ui_lint_applicable {
+        checks_run += 1;
+    }
     let mut merged_lsp_and_ui: Vec<String> = lsp_errors.to_vec();
     for finding in &ui_findings {
         merged_lsp_and_ui.push(finding.format_diagnostic());
@@ -672,8 +847,30 @@ pub fn verify_project_sync_with_ui_lint(
         }
     }
 
-    let command_output = command_failed.then_some((combined_output, true));
+    let has_external_signal = !merged_lsp_and_ui.is_empty()
+        || dev_crash.is_some_and(|s| !s.trim().is_empty());
+
     let duration_ms = start.elapsed().as_millis() as u64;
+    if !command_failed && !has_external_signal {
+        if let Some(summary) = infra_fault {
+            return ShadowVerifyResult {
+                root: root.to_path_buf(),
+                check_name,
+                status: ShadowVerifyStatus::InfraFault { summary },
+                duration_ms,
+            };
+        }
+        if checks_run == 0 {
+            return ShadowVerifyResult {
+                root: root.to_path_buf(),
+                check_name,
+                status: ShadowVerifyStatus::NoOracle,
+                duration_ms,
+            };
+        }
+    }
+
+    let command_output = command_failed.then_some((combined_output, true));
     let result = build_failure_result(
         root,
         check_name,
@@ -812,6 +1009,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s
             } => {
                 assert_eq!(error_count, 2);
                 assert!(repair_prompt.len() <= MAX_REPAIR_PROMPT_BYTES);
+                assert!(repair_prompt.starts_with("#DIAG1 orc="));
                 assert!(repair_prompt.contains("error[E0308]: mismatched types"));
                 assert!(repair_prompt.contains("--> src/lib.rs:2:9"));
                 assert!(repair_prompt.contains("compute_sum"));
@@ -820,7 +1018,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s
                 assert!(!repair_prompt.contains("Finished `dev`"));
                 assert!(!repair_prompt.contains("unused variable"));
             }
-            ShadowVerifyStatus::Passed => panic!("expected Failed status"),
+            other => panic!("expected Failed status, got {other:?}"),
         }
     }
 
@@ -883,7 +1081,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s
                 assert!(repair_prompt.contains("canvas/no-raw-color"));
                 assert!(repair_prompt.contains("canvas/focus-visible"));
             }
-            ShadowVerifyStatus::Passed => panic!("expected UI lint failures"),
+            other => panic!("expected UI lint failures, got {other:?}"),
         }
 
         let off = verify_project_sync_with_ui_lint(
@@ -893,7 +1091,46 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s
             None,
             crate::ui_lint::UiLintTier::Off,
         );
-        assert!(matches!(off.status, ShadowVerifyStatus::Passed));
+        assert!(matches!(off.status, ShadowVerifyStatus::NoOracle));
+    }
+
+    #[test]
+    fn empty_repo_returns_no_oracle_instead_of_vacuous_pass() {
+        let dir = TempDir::new("no-oracle");
+        dir.write("notes.md", "# hello\n");
+        let res = verify_project_sync_with_ui_lint(
+            &dir.path,
+            &[dir.path.join("notes.md")],
+            &[],
+            None,
+            crate::ui_lint::UiLintTier::Recommended,
+        );
+        assert_eq!(res.status, ShadowVerifyStatus::NoOracle);
+    }
+
+    #[test]
+    fn touched_python_file_uses_py_compile_oracle() {
+        let dir = TempDir::new("py-compile");
+        dir.write("script.py", "def ok(x):\n    return x + 1\n");
+        let touched = vec![dir.path.join("script.py")];
+        let checks = touched_syntax_checks(&dir.path, &touched);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].0, "python3");
+        assert_eq!(checks[0].1, vec!["-m", "py_compile", "script.py"]);
+
+        dir.write("broken.py", "def bad(:\n    pass\n");
+        let broken = verify_project_sync_with_ui_lint(
+            &dir.path,
+            &[dir.path.join("broken.py")],
+            &[],
+            None,
+            crate::ui_lint::UiLintTier::Recommended,
+        );
+        assert_eq!(broken.check_name, "python3 -m py_compile");
+        assert!(matches!(
+            broken.status,
+            ShadowVerifyStatus::Failed { .. } | ShadowVerifyStatus::InfraFault { .. }
+        ));
     }
 
     #[test]

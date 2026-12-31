@@ -231,33 +231,51 @@ pub struct RaceCandidateScore {
     pub label: String,
     pub worktree: PathBuf,
     pub passed: bool,
+    pub verified: bool,
     pub error_count: usize,
     pub diff_lines: usize,
+    pub craft_score: Option<u8>,
 }
 
-/// Convert a candidate's shadow verification result and diff size into a comparable score.
+/// Convert a candidate's shadow verification result, optional UI craft score, and
+/// diff size into a comparable score.
 pub fn score_race_candidate(
     label: &str,
     worktree: PathBuf,
     verify: &ShadowVerifyResult,
     diff_lines: usize,
 ) -> RaceCandidateScore {
-    let (passed, error_count) = match &verify.status {
-        ShadowVerifyStatus::Passed => (true, 0),
-        ShadowVerifyStatus::Failed { error_count, .. } => (false, *error_count),
+    score_race_candidate_with_craft(label, worktree, verify, diff_lines, None)
+}
+
+/// Same as [`score_race_candidate`], attaching an optional anti-slop UI craft score (`0..=100`).
+pub fn score_race_candidate_with_craft(
+    label: &str,
+    worktree: PathBuf,
+    verify: &ShadowVerifyResult,
+    diff_lines: usize,
+    craft_score: Option<u8>,
+) -> RaceCandidateScore {
+    let (passed, verified, error_count) = match &verify.status {
+        ShadowVerifyStatus::Passed => (true, true, 0),
+        ShadowVerifyStatus::Failed { error_count, .. } => (false, true, *error_count),
+        ShadowVerifyStatus::NoOracle | ShadowVerifyStatus::InfraFault { .. } => (true, false, 0),
     };
 
     RaceCandidateScore {
         label: label.to_string(),
         worktree,
         passed,
+        verified,
         error_count,
         diff_lines,
+        craft_score,
     }
 }
 
-/// Pick the winning race candidate: prefers passing over failing, then fewer
-/// errors, then a smaller diff.
+/// Pick the winning race candidate: prefers passing over failing, then verified
+/// pass over unverified, then fewer errors, then higher UI craft score when both
+/// candidates carry one, then a smaller diff.
 pub fn pick_race_winner<'a>(
     a: &'a RaceCandidateScore,
     b: &'a RaceCandidateScore,
@@ -265,8 +283,16 @@ pub fn pick_race_winner<'a>(
     if a.passed != b.passed {
         return if a.passed { a } else { b };
     }
+    if a.passed && a.verified != b.verified {
+        return if a.verified { a } else { b };
+    }
     if a.error_count != b.error_count {
         return if a.error_count < b.error_count { a } else { b };
+    }
+    if let (Some(ca), Some(cb)) = (a.craft_score, b.craft_score)
+        && ca != cb
+    {
+        return if cb > ca { b } else { a };
     }
     if b.diff_lines < a.diff_lines { b } else { a }
 }
@@ -340,6 +366,141 @@ pub fn create_race_worktrees(root: &Path, race_id: &str) -> Result<(PathBuf, Pat
     }
 
     Ok((wt_a, wt_b))
+}
+
+/// Extract tracked binary diffs and untracked non-ignored files from `winner_wt`
+/// and apply them onto `root` via `git apply --3way` so `/race` never discards
+/// the winning patch. Returns the number of changed files applied.
+pub fn apply_winner_patch_to_root(root: &Path, winner_wt: &Path) -> Result<usize, String> {
+    let diff_out = Command::new("git")
+        .args(["-C", &winner_wt.to_string_lossy(), "diff", "--binary", "HEAD"])
+        .output()
+        .map_err(|e| format!("failed to extract winner diff: {e}"))?;
+    if !diff_out.status.success() {
+        return Err(format!(
+            "git diff failed on winner worktree: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        ));
+    }
+
+    let names_out = Command::new("git")
+        .args([
+            "-C",
+            &winner_wt.to_string_lossy(),
+            "diff",
+            "--name-only",
+            "HEAD",
+        ])
+        .output()
+        .ok();
+    let tracked_count = names_out
+        .as_ref()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        })
+        .unwrap_or(0);
+
+    if !diff_out.stdout.is_empty() {
+        use std::io::Write;
+        let mut child = Command::new("git")
+            .args(["-C", &root.to_string_lossy(), "apply", "--3way", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn git apply: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&diff_out.stdout)
+                .map_err(|e| format!("failed to write winner patch to git apply: {e}"))?;
+        }
+        let applied = child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting for git apply: {e}"))?;
+        if !applied.status.success() {
+            return Err(format!(
+                "git apply --3way failed: {}",
+                String::from_utf8_lossy(&applied.stderr).trim()
+            ));
+        }
+    }
+
+    let untracked_out = Command::new("git")
+        .args([
+            "-C",
+            &winner_wt.to_string_lossy(),
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        .map_err(|e| format!("failed to list untracked files in winner worktree: {e}"))?;
+    let mut untracked_count = 0usize;
+    if untracked_out.status.success() {
+        for rel in String::from_utf8_lossy(&untracked_out.stdout).lines() {
+            let rel = rel.trim();
+            if rel.is_empty() {
+                continue;
+            }
+            let src = winner_wt.join(rel);
+            let dst = root.join(rel);
+            if src.is_file() {
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
+                }
+                fs::copy(&src, &dst)
+                    .map_err(|e| format!("failed to copy untracked file {rel}: {e}"))?;
+                untracked_count += 1;
+            }
+        }
+    }
+
+    Ok(tracked_count + untracked_count)
+}
+
+/// Create up to 3 detached git worktrees (`c0..cN`) under `<temp_dir>/chat-dag/<run_id>`
+/// for parallel execution of disjoint `@DAG` components. Cleans up on partial failure.
+pub fn create_dag_worktrees(root: &Path, run_id: &str, count: usize) -> Result<Vec<PathBuf>, String> {
+    let take = count.min(3);
+    if take == 0 {
+        return Ok(Vec::new());
+    }
+    let base = std::env::temp_dir()
+        .join("chat-dag")
+        .join(sanitize_race_id(run_id));
+    fs::create_dir_all(&base)
+        .map_err(|e| format!("failed to create dag dir {}: {e}", base.display()))?;
+    let mut created: Vec<PathBuf> = Vec::with_capacity(take);
+    for i in 0..take {
+        let wt = base.join(format!("c{i}"));
+        if let Err(err) = add_detached_worktree(root, &wt) {
+            for prev in &created {
+                remove_worktree(root, prev);
+            }
+            let _ = fs::remove_dir(&base);
+            return Err(err);
+        }
+        created.push(wt);
+    }
+    Ok(created)
+}
+
+/// Remove a slice of temporary `@DAG` worktrees and prune git metadata.
+pub fn cleanup_dag_worktrees(root: &Path, worktrees: &[PathBuf]) {
+    for wt in worktrees {
+        remove_worktree(root, wt);
+    }
+    let _ = Command::new("git")
+        .args(["worktree", "prune"])
+        .current_dir(root)
+        .output();
+    if let Some(parent) = worktrees.first().and_then(|p| p.parent()) {
+        let _ = fs::remove_dir(parent);
+    }
 }
 
 /// Force-remove both race worktrees and prune git worktree metadata.
@@ -538,10 +699,81 @@ mod tests {
         assert!(wt_a.join("README.md").is_file());
         assert!(wt_b.join("README.md").is_file());
 
+        fs::write(wt_a.join("README.md"), "winner\n").unwrap();
+        fs::write(wt_a.join("new_file.txt"), "added\n").unwrap();
+        let applied = apply_winner_patch_to_root(&repo, &wt_a).unwrap();
+        assert_eq!(applied, 2);
+        assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "winner\n");
+        assert_eq!(fs::read_to_string(repo.join("new_file.txt")).unwrap(), "added\n");
+
         cleanup_race_worktrees(&repo, &wt_a, &wt_b);
         assert!(!wt_a.exists());
         assert!(!wt_b.exists());
 
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn pick_race_winner_prefers_higher_craft_score_when_both_verified() {
+        let low = score_race_candidate_with_craft(
+            "A",
+            PathBuf::from("/tmp/a"),
+            &ShadowVerifyResult {
+                root: PathBuf::from("/tmp/a"),
+                check_name: "ui-lint".to_string(),
+                status: ShadowVerifyStatus::Passed,
+                duration_ms: 10,
+            },
+            10,
+            Some(62),
+        );
+        let high = score_race_candidate_with_craft(
+            "B",
+            PathBuf::from("/tmp/b"),
+            &ShadowVerifyResult {
+                root: PathBuf::from("/tmp/b"),
+                check_name: "ui-lint".to_string(),
+                status: ShadowVerifyStatus::Passed,
+                duration_ms: 10,
+            },
+            40,
+            Some(91),
+        );
+        assert_eq!(pick_race_winner(&low, &high).label, "B");
+    }
+
+    #[test]
+    fn dag_worktrees_merge_disjoint_patches_and_cleanup() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!("chat-dag-test-{stamp}"));
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "t@e"],
+            &["config", "user.name", "T"],
+        ] {
+            assert!(Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        }
+        fs::write(repo.join("a.txt"), "a0\n").unwrap();
+        fs::write(repo.join("b.txt"), "b0\n").unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo).status().unwrap().success());
+
+        let wts = create_dag_worktrees(&repo, &format!("dag-{stamp}"), 2).unwrap();
+        assert_eq!(wts.len(), 2);
+        fs::write(wts[0].join("a.txt"), "a1\n").unwrap();
+        fs::write(wts[1].join("b.txt"), "b1\n").unwrap();
+
+        assert_eq!(apply_winner_patch_to_root(&repo, &wts[0]).unwrap(), 1);
+        assert_eq!(apply_winner_patch_to_root(&repo, &wts[1]).unwrap(), 1);
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "a1\n");
+        assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "b1\n");
+
+        cleanup_dag_worktrees(&repo, &wts);
+        assert!(!wts[0].exists() && !wts[1].exists());
         let _ = fs::remove_dir_all(&repo);
     }
 }

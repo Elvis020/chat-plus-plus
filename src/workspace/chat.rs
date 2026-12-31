@@ -2008,7 +2008,32 @@ impl Workspace {
                     )
                     .into_any_element(),
             ),
-            crate::shadow_verifier::ShadowVerifyStatus::Failed { .. } => None,
+            crate::shadow_verifier::ShadowVerifyStatus::Failed { .. }
+            | crate::shadow_verifier::ShadowVerifyStatus::NoOracle => None,
+            crate::shadow_verifier::ShadowVerifyStatus::InfraFault { summary } => Some(
+                row()
+                    .id(("shadow-verify-infra", thread.id))
+                    .flex_shrink_0()
+                    .h(px(24.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .rounded_full()
+                    .bg(rgb(colors.chrome))
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .text_color(rgb(colors.muted))
+                    .child("Oracle unavailable")
+                    .child(
+                        div()
+                            .max_w(px(220.))
+                            .truncate()
+                            .text_size(px(crate::theme::scaled_ui(11.)))
+                            .text_color(rgb(colors.muted))
+                            .child(summary.clone()),
+                    )
+                    .into_any_element(),
+            ),
         });
 
         if passed_badge.is_none() && steps.is_empty() {

@@ -51,6 +51,10 @@ const IGNORED_DIRS: &[&str] = &[
     "node_modules",
     "build",
     "dist",
+    "vendor",
+    "third_party",
+    "Pods",
+    ".chat",
     ".codebase-indexer",
     ".claude",
     "__pycache__",
@@ -507,6 +511,26 @@ fn record_telemetry_access_at(
     res
 }
 
+/// Lightweight index scale snapshot `(file_count, total_raw_tokens)` used by
+/// `self_tuning` to gate `DiscoveryMode::DirectFirst` off on medium/large repos.
+pub fn index_scale_stats(root: &Path) -> (usize, u64) {
+    let db_path = resolve_index_db(root);
+    if !db_path.is_file() {
+        return (0, 0);
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
+        return (0, 0);
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+    conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(raw_tokens), 0) FROM files",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?.max(0) as usize, r.get::<_, i64>(1)?.max(0) as u64)),
+    )
+    .unwrap_or((0, 0))
+}
+
 /// Read time-decayed telemetry reinforcement boosts from `index.db`'s `access_log` table,
 /// bounded via `tanh` to `[-0.5, 2.0]` (matching `symbol_index.py`).
 pub fn read_telemetry_boosts(root: &Path) -> HashMap<String, f64> {
@@ -546,7 +570,7 @@ fn read_telemetry_boosts_at(db_path: &Path) -> HashMap<String, f64> {
         let weight = match action.as_str() {
             "edit" => 2.0,
             "read" => 0.8,
-            "search_hit" => 0.1,
+            "search" | "search_hit" => 0.1,
             "ignored" => -0.5,
             _ => continue,
         };
@@ -828,9 +852,25 @@ fn extract_symbols_for_index(rel_path: &str, code: &str) -> Vec<IndexedSymbol> {
         if trimmed.is_empty() || is_comment_line(trimmed) || is_import_line(trimmed) {
             continue;
         }
-        let Some(signature) = parse_decl(trimmed) else {
+        let Some(mut signature) = parse_decl(trimmed) else {
             continue;
         };
+        if (trimmed.starts_with("pub ")
+            || trimmed.starts_with("pub(")
+            || trimmed.starts_with("export ")
+            || trimmed.starts_with("public "))
+            && !signature.starts_with("pub")
+            && !signature.starts_with("export")
+        {
+            let prefix = if trimmed.starts_with("export ") {
+                "export "
+            } else if trimmed.starts_with("public ") {
+                "public "
+            } else {
+                "pub "
+            };
+            signature = format!("{prefix}{signature}");
+        }
         let (kind, Some(name)) = classify_symbol_kind(trimmed) else {
             continue;
         };
@@ -842,8 +882,7 @@ fn extract_symbols_for_index(rel_path: &str, code: &str) -> Vec<IndexedSymbol> {
             code.len()
         };
         let byte_len = raw_end.saturating_sub(byte_start);
-        let full_slice = &code[byte_start..byte_start + byte_len];
-        let body = truncate_utf8(full_slice, MAX_INDEX_SYMBOL_BODY_BYTES).to_string();
+        let body = String::new();
 
         out.push(IndexedSymbol {
             name,
@@ -867,13 +906,63 @@ fn extract_import_edges(
 ) -> Vec<String> {
     let mut dsts = HashSet::new();
     let parent_dir = Path::new(rel_path).parent().unwrap_or_else(|| Path::new(""));
+    let file_stem = Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
 
     for raw_line in code.lines() {
         let trimmed = raw_line.trim();
+        // Rust submodule declarations: `mod foo;`, `pub mod foo;`, `pub(crate) mod foo;`
+        if rel_path.ends_with(".rs") && trimmed.ends_with(';') {
+            let mod_rest = trimmed
+                .strip_prefix("mod ")
+                .or_else(|| trimmed.strip_prefix("pub mod "))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("pub(")
+                        .and_then(|r| r.split_once(") mod "))
+                        .map(|(_, after)| after)
+                });
+            if let Some(after) = mod_rest {
+                let mod_name = after.trim_end_matches(';').trim();
+                if !mod_name.is_empty()
+                    && mod_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    let parent_str = parent_dir.to_string_lossy().replace('\\', "/");
+                    let candidates = [
+                        if parent_str.is_empty() {
+                            format!("{mod_name}.rs")
+                        } else {
+                            format!("{parent_str}/{mod_name}.rs")
+                        },
+                        if parent_str.is_empty() {
+                            format!("{mod_name}/mod.rs")
+                        } else {
+                            format!("{parent_str}/{mod_name}/mod.rs")
+                        },
+                        if parent_str.is_empty() {
+                            format!("{file_stem}/{mod_name}.rs")
+                        } else {
+                            format!("{parent_str}/{file_stem}/{mod_name}.rs")
+                        },
+                    ];
+                    for cand in candidates {
+                        let norm = normalize_rel_path(&cand);
+                        if known_paths.contains(&norm) && norm != rel_path {
+                            dsts.insert(norm);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         if !is_import_line(trimmed) {
             continue;
         }
-        // Rust: `use crate::foo::bar;` / `use super::baz;`
+        // Rust: `use crate::foo::bar;` / `use crate::foo::{a, b};` / `use super::baz;`
         if let Some(rest) = trimmed.strip_prefix("use ") {
             let clean = rest
                 .trim_start_matches("crate::")
@@ -885,6 +974,24 @@ fn extract_import_edges(
                     for m in matches {
                         if m != rel_path {
                             dsts.insert(m.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(brace_start) = clean.find('{')
+                && let Some(brace_end_rel) = clean[brace_start + 1..].find('}')
+            {
+                let inner = &clean[brace_start + 1..brace_start + 1 + brace_end_rel];
+                for item in inner.split(',') {
+                    let seg = item.trim().split("::").next().unwrap_or("");
+                    let stem = seg.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                    if !stem.is_empty()
+                        && let Some(matches) = stem_index.get(stem)
+                    {
+                        for m in matches {
+                            if m != rel_path {
+                                dsts.insert(m.clone());
+                            }
                         }
                     }
                 }
@@ -1282,9 +1389,10 @@ pub fn export_machine_ir_filtered(
         true
     };
 
+    let boosts = read_telemetry_boosts_at(&db_path);
     {
         let mut stmt = conn
-            .prepare("SELECT path, raw_tokens, pagerank FROM files ORDER BY path ASC")
+            .prepare("SELECT path, raw_tokens, pagerank FROM files ORDER BY pagerank DESC, raw_tokens DESC, path ASC")
             .map_err(|e| format!("Failed to query files: {e}"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -1295,20 +1403,32 @@ pub fn export_machine_ir_filtered(
                 ))
             })
             .map_err(|e| format!("Failed to read files: {e}"))?;
-        for row in rows.flatten() {
-            if let Some(prefix) = norm_prefix
-                && !row.0.starts_with(prefix)
-            {
-                continue;
-            }
+        let mut ranked: Vec<(String, i64, f64, f64)> = rows
+            .flatten()
+            .filter(|(path, _, _)| match norm_prefix {
+                Some(prefix) => path.starts_with(prefix),
+                None => true,
+            })
+            .map(|(path, raw_tok, pr)| {
+                let score = pr + boosts.get(&path).copied().unwrap_or(0.0) * 0.05;
+                (path, raw_tok, pr, score)
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.3.partial_cmp(&a.3)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (path, raw_tok, pr, _) in ranked {
             total_files += 1;
             if truncated {
                 continue;
             }
             let id = emitted_files + 1;
-            let line = format!("{id}={}|{}|{:.4}\n", row.0, row.1, row.2);
+            let line = format!("{id}={path}|{raw_tok}|{pr:.4}\n");
             if push_capped(&mut out, &line, &mut truncated) {
-                path_to_id.insert(row.0, id);
+                path_to_id.insert(path, id);
                 emitted_files += 1;
             }
         }
@@ -1343,7 +1463,7 @@ pub fn export_machine_ir_filtered(
     if include_symbols && !truncated && push_capped(&mut out, "@S\n", &mut truncated) {
         let mut stmt = conn
             .prepare(
-                "SELECT file_path, kind, name, byte_start, byte_len FROM symbols ORDER BY file_path ASC, byte_start ASC, id ASC",
+                "SELECT file_path, kind, name, byte_start, byte_len FROM symbols ORDER BY byte_start ASC, id ASC",
             )
             .map_err(|e| format!("Failed to query symbols: {e}"))?;
         let rows = stmt
@@ -1357,11 +1477,16 @@ pub fn export_machine_ir_filtered(
                 ))
             })
             .map_err(|e| format!("Failed to read symbols: {e}"))?;
+        let mut ranked_syms: Vec<(usize, i64, String, String, i64)> = Vec::new();
         for (file_path, kind, name, byte_start, byte_len) in rows.flatten() {
             let Some(&fid) = path_to_id.get(&file_path) else {
                 continue;
             };
             total_symbols += 1;
+            ranked_syms.push((fid, byte_start, kind, name, byte_len));
+        }
+        ranked_syms.sort_by_key(|s| (s.0, s.1));
+        for (fid, byte_start, kind, name, byte_len) in ranked_syms {
             if truncated {
                 continue;
             }
@@ -1384,6 +1509,279 @@ pub fn export_machine_ir_filtered(
         ));
     }
     Ok(out)
+}
+
+fn infer_effect_bits(kind: &str, signature: &str) -> String {
+    let type_code = match kind {
+        "function" | "fn" | "method" | "def" | "func" => 'F',
+        "struct" => 'S',
+        "enum" => 'E',
+        "trait" | "interface" | "protocol" => 'I',
+        "impl" => 'M',
+        "class" => 'C',
+        _ => 'T',
+    };
+    let lower = signature.to_ascii_lowercase();
+    let vis = if signature.starts_with("pub ")
+        || signature.starts_with("export ")
+        || signature.starts_with("public ")
+    {
+        'p'
+    } else {
+        'n'
+    };
+    let mut out = String::with_capacity(16);
+    out.push(type_code);
+    out.push(vis);
+    if lower.contains("async ") {
+        out.push_str("+async");
+    }
+    if lower.contains("unsafe ") {
+        out.push_str("+unsafe");
+    }
+    if lower.contains("&mut ") {
+        out.push_str("+mut");
+    }
+    if lower.contains("io::") || lower.contains("fs::") || lower.contains("command::") {
+        out.push_str("+io");
+    }
+    if lower.contains("#[test]") || lower.contains("fn test_") {
+        out.push_str("+test");
+    }
+    out
+}
+
+/// Export a BPE-isolated, pipe-delimited `#IR2` typed/effect property graph
+/// ordered by `PageRank + TelemetryBoost DESC` with directory prefix interning.
+pub fn export_machine_ir_v2(
+    root: &Path,
+    path_prefix: Option<&str>,
+    include_symbols: bool,
+    max_bytes: Option<usize>,
+) -> Result<String, String> {
+    sync_index_db(root)?;
+    let db_path = resolve_index_db(root);
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("Failed to open index db {}: {e}", db_path.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+
+    let norm_prefix = path_prefix
+        .map(str::trim)
+        .map(|p| p.trim_start_matches("./").trim_start_matches('/'))
+        .filter(|p| !p.is_empty());
+
+    let boosts = read_telemetry_boosts_at(&db_path);
+    let mut stmt = conn
+        .prepare("SELECT path, raw_tokens, pagerank FROM files ORDER BY pagerank DESC, raw_tokens DESC, path ASC")
+        .map_err(|e| format!("Failed to query files: {e}"))?;
+    let mut ranked: Vec<(String, i64, f64, f64)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(|e| format!("Failed to read files: {e}"))?
+        .flatten()
+        .filter(|(p, _, _)| norm_prefix.is_none_or(|pfx| p.starts_with(pfx)))
+        .map(|(p, tok, pr)| {
+            let score = pr + boosts.get(&p).copied().unwrap_or(0.0) * 0.05;
+            (p, tok, pr, score)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.3.partial_cmp(&a.3)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let soft_cap = max_bytes.map(|c| c.saturating_sub(140));
+    let mut out = String::from("#IR2\n@D\n");
+    let mut dir_to_id: BTreeMap<String, usize> = BTreeMap::new();
+    for (p, _, _, _) in &ranked {
+        let dir = Path::new(p)
+            .parent()
+            .map(|d| d.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if !dir.is_empty() && !dir_to_id.contains_key(&dir) {
+            let next = dir_to_id.len();
+            dir_to_id.insert(dir, next);
+        }
+    }
+    let mut truncated = false;
+    let push_capped = |buf: &mut String, line: &str, trunc: &mut bool| -> bool {
+        if let Some(cap) = soft_cap
+            && buf.len() + line.len() > cap
+        {
+            *trunc = true;
+            return false;
+        }
+        buf.push_str(line);
+        true
+    };
+    for (dir, id) in &dir_to_id {
+        if !push_capped(&mut out, &format!("{id}={dir}\n"), &mut truncated) {
+            break;
+        }
+    }
+
+    let mut path_to_id: HashMap<String, usize> = HashMap::new();
+    if !truncated && push_capped(&mut out, "@F\n", &mut truncated) {
+        for (path, raw_tok, pr, _) in &ranked {
+            let id = path_to_id.len() + 1;
+            let parent = Path::new(path)
+                .parent()
+                .map(|d| d.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let fname = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path.as_str());
+            let short = dir_to_id
+                .get(&parent)
+                .map(|d| format!("{d}/{fname}"))
+                .unwrap_or_else(|| path.clone());
+            let p_pct = (*pr * 100.0).round().clamp(0.0, 99.0) as u32;
+            let line = format!("f{id}|{short}|{raw_tok}t|p{p_pct:02}\n");
+            if push_capped(&mut out, &line, &mut truncated) {
+                path_to_id.insert(path.clone(), id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    if include_symbols && !truncated && push_capped(&mut out, "@S\n", &mut truncated) {
+        let mut s_stmt = conn
+            .prepare("SELECT file_path, kind, name, signature, byte_start, byte_len FROM symbols ORDER BY byte_start ASC, id ASC")
+            .map_err(|e| format!("Failed to query symbols: {e}"))?;
+        let mut syms: Vec<(usize, i64, String, String, String, i64)> = s_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to read symbols: {e}"))?
+            .flatten()
+            .filter_map(|(fp, kind, name, sig, bs, bl)| {
+                let &fid = path_to_id.get(&fp)?;
+                Some((fid, bs, kind, name, sig, bl))
+            })
+            .collect();
+        syms.sort_by_key(|s| (s.0, s.1));
+        for (fid, bs, kind, name, sig, bl) in syms {
+            let eff = infer_effect_bits(&kind, &sig);
+            let line = format!("f{fid}|{eff}|{name}|@{bs}+{bl}\n");
+            if !push_capped(&mut out, &line, &mut truncated) {
+                break;
+            }
+        }
+    }
+
+    if !truncated && push_capped(&mut out, "@G\n", &mut truncated) {
+        let mut edge_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        if let Ok(mut e_stmt) = conn.prepare("SELECT src, dst FROM edges ORDER BY src ASC, dst ASC")
+            && let Ok(rows) =
+                e_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (src, dst) in rows.flatten() {
+                if let (Some(&s), Some(&d)) = (path_to_id.get(&src), path_to_id.get(&dst)) {
+                    edge_map.entry(s).or_default().push(d);
+                }
+            }
+        }
+        for (s, mut dsts) in edge_map {
+            dsts.sort_unstable();
+            dsts.dedup();
+            let list = dsts
+                .into_iter()
+                .map(|d| format!("f{d}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            if !push_capped(&mut out, &format!("f{s}>{list}\n"), &mut truncated) {
+                break;
+            }
+        }
+    }
+
+    if truncated {
+        out.push_str(&format!(
+            "# TRUNCATED #IR2 at {}B. Narrow with path_prefix or include_symbols=false.\n",
+            max_bytes.unwrap_or(0)
+        ));
+    }
+    Ok(out)
+}
+
+/// Read-only 1-hop LARGER ego-graph header for a file (`@EGO in=[...] out=[...] tests=[...]`).
+pub fn ego_graph_header(root: &Path, rel_path: &str) -> Option<String> {
+    let db_path = resolve_index_db(root);
+    if !db_path.is_file() {
+        return None;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(&db_path, flags).ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+
+    let incoming: Vec<String> = conn
+        .prepare("SELECT src FROM edges WHERE dst = ?1 ORDER BY src ASC LIMIT 5")
+        .ok()
+        .and_then(|mut st| {
+            st.query_map([rel_path], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    let outgoing: Vec<String> = conn
+        .prepare("SELECT dst FROM edges WHERE src = ?1 ORDER BY dst ASC LIMIT 5")
+        .ok()
+        .and_then(|mut st| {
+            st.query_map([rel_path], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    let tests = covering_test_files_for(root, &[rel_path.to_owned()], 3);
+    if incoming.is_empty() && outgoing.is_empty() && tests.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "@EGO in=[{}] out=[{}] tests=[{}]",
+        incoming.join(","),
+        outgoing.join(","),
+        tests.join(",")
+    ))
+}
+
+/// Load directed file edges from `index.db` (read-only) for DAG partitioning.
+pub fn load_file_edges(root: &Path) -> Vec<(String, String)> {
+    let db_path = resolve_index_db(root);
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
+        return Vec::new();
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+    conn.prepare("SELECT src, dst FROM edges")
+        .ok()
+        .and_then(|mut st| {
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
 }
 
 /// O(1) byte-range file slice inside `root` with canonical path-traversal check
@@ -6076,9 +6474,10 @@ pub fn bar<'a, 'b>(
 
         let ir = export_machine_ir(dir.path()).expect("export_machine_ir should succeed");
         assert!(ir.starts_with("#IR1\n@F\n"));
-        assert!(ir.contains("1=src/a.rs|"));
-        assert!(ir.contains("2=src/b.rs|"));
-        assert!(ir.contains("\n@E\n1>2\n"));
+        // `src/b.rs` is imported by `src/a.rs`, so PageRank emits `src/b.rs` as ID 1.
+        assert!(ir.contains("1=src/b.rs|"));
+        assert!(ir.contains("2=src/a.rs|"));
+        assert!(ir.contains("\n@E\n2>1\n"));
         assert!(ir.contains(":F:entry@"));
         assert!(ir.contains(":F:work@"));
 
@@ -6171,5 +6570,63 @@ warning: unused variable x
         assert!(distilled.contains("error[E0308]: mismatched types"));
         assert!(distilled.contains("src/lib.rs:12:5"));
         assert!(distilled.contains("warning: unused variable x"));
+    }
+
+    #[test]
+    fn vendor_ignored_search_boosts_and_ir_ranks_by_pagerank() {
+        let dir = TempDir::new("ir-ranking-vendor");
+        fs::create_dir_all(dir.path.join(".codebase-indexer")).unwrap();
+        dir.write("vendor/gpui/huge.rs", "pub fn vendor_fn() {}\n");
+        dir.write("src/aaa_low.rs", "pub fn alpha_low() {}\n");
+        dir.write("src/zzz_hub.rs", "pub fn hub_core() {}\n");
+        dir.write("src/caller_1.rs", "use crate::zzz_hub;\npub fn c1() {}\n");
+        dir.write("src/caller_2.rs", "use crate::zzz_hub;\npub fn c2() {}\n");
+
+        let _ = sync_index_db(dir.path()).unwrap();
+        let (count, _) = index_scale_stats(dir.path());
+        assert_eq!(count, 4, "vendor/ files must be excluded from index");
+
+        record_telemetry_access(dir.path(), "src/zzz_hub.rs", "search", Some("hub"), None);
+        let boosts = read_telemetry_boosts(dir.path());
+        assert!(
+            boosts.get("src/zzz_hub.rs").copied().unwrap_or(0.0) > 0.0,
+            "search telemetry must produce a positive boost"
+        );
+
+        let ir = export_machine_ir_filtered(dir.path(), None, false, None).unwrap();
+        let pos_hub = ir.find("src/zzz_hub.rs").expect("hub in IR");
+        let pos_low = ir.find("src/aaa_low.rs").expect("low in IR");
+        assert!(
+            pos_hub < pos_low,
+            "high-PageRank/telemetry hub should emit before alphabetical aaa_low:\n{ir}"
+        );
+
+        let ir2 = export_machine_ir_v2(dir.path(), None, true, None).unwrap();
+        assert!(ir2.starts_with("#IR2\n@D\n"));
+        assert!(ir2.contains("@F\n"));
+        assert!(ir2.contains("@S\n"));
+        assert!(ir2.contains("@G\n"));
+        assert!(ir2.contains("|Fp|hub_core|"));
+
+        let ego = ego_graph_header(dir.path(), "src/zzz_hub.rs").expect("ego header");
+        assert!(ego.contains("in=[src/caller_1.rs,src/caller_2.rs]"));
+    }
+
+    #[test]
+    fn extract_import_edges_handles_rust_mod_and_grouped_use() {
+        let mut known = HashSet::new();
+        for p in ["src/main.rs", "src/chat.rs", "src/side.rs", "src/a.rs", "src/b.rs"] {
+            known.insert(p.to_string());
+        }
+        let mut stems: HashMap<String, Vec<String>> = HashMap::new();
+        stems.insert("a".into(), vec!["src/a.rs".into()]);
+        stems.insert("b".into(), vec!["src/b.rs".into()]);
+
+        let code = "mod chat;\npub(super) mod side;\nuse crate::utils::{a, b};\n";
+        let edges = extract_import_edges("src/main.rs", code, &known, &stems);
+        assert!(edges.contains(&"src/chat.rs".to_string()));
+        assert!(edges.contains(&"src/side.rs".to_string()));
+        assert!(edges.contains(&"src/a.rs".to_string()));
+        assert!(edges.contains(&"src/b.rs".to_string()));
     }
 }

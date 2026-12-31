@@ -27,6 +27,7 @@ mod project_icon;
 mod pstack;
 mod remote;
 mod revisit;
+mod rule_engine;
 mod self_tuning;
 mod settings;
 mod shadow_verifier;
@@ -36,8 +37,11 @@ mod store;
 mod sys_limits;
 mod theme;
 mod trace_learning;
+mod turn_guard;
+mod ui_creativity;
 mod ui_lint;
 mod voice;
+mod wire_shim;
 mod workspace;
 mod worktree_tool;
 mod ztk;
@@ -169,6 +173,14 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(wire_shim::FLAG) {
+        std::process::exit(wire_shim::serve(&args[1..]));
+    }
+    if let Some(argv0) = std::env::args().next()
+        && let Some(tool) = wire_shim::invoked_as_shim(&argv0)
+    {
+        std::process::exit(wire_shim::run_shim(tool, &args));
+    }
     if args.first().map(String::as_str) == Some(worktree_tool::FLAG) {
         worktree_tool::serve(&args[1..]);
         return;

@@ -22,6 +22,12 @@ const MAX_USER_GOAL_BYTES: usize = 4_000;
 const MAX_LAST_REPLY_BYTES: usize = 4_000;
 const MAX_DIFF_SUMMARY_BYTES: usize = 4_000;
 const MAX_LSP_ERROR_LINES: usize = 10;
+/// Idle gap (seconds) after which provider prompt caches have likely expired,
+/// making a fold into `@SBR/1` free of KV-cache invalidation cost.
+pub const COLD_TTL_SECS: i64 = 300;
+const MAX_SBR_BYTES: usize = 9_600;
+const MAX_HOT_FILES: usize = 3;
+const MAX_HOT_LINES_PER_FILE: usize = 24;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeadContextReport {
@@ -40,9 +46,200 @@ fn tool_output_bytes(call: &ToolCall) -> usize {
     let diff_bytes: usize = call
         .diffs
         .iter()
-        .map(|d| d.old.as_deref().map_or(0, str::len) + d.new.len())
+        .map(|d| crate::model::changed_diff_bytes(d.old.as_deref().unwrap_or(""), &d.new))
         .sum();
     call.output.len() + diff_bytes
+}
+
+/// True when the thread has been idle past the provider cache TTL cliff and
+/// carries enough dead context that folding into `@SBR/1` saves uncached prefill.
+pub fn should_fold_on_ttl_cliff(last_activity_ms: Option<i64>, now_ms: i64, dead_tokens: u64) -> bool {
+    let Some(last) = last_activity_ms else {
+        return false;
+    };
+    now_ms.saturating_sub(last) >= COLD_TTL_SECS * 1_000 && dead_tokens >= 25_000
+}
+
+fn sbr_line_hash_2(line: &str) -> String {
+    let h = crate::worktree_tool::line_hash_2(line);
+    let mut s = String::with_capacity(2);
+    s.push(h[0]);
+    s.push(h[1]);
+    s
+}
+
+/// Build a zero-prose `@SBR/1` Symbolic Belief-State Register (`<= 9,600` bytes)
+/// pre-loading top active `#HL1` file slices into `!HOT_WORKING_SET` so the
+/// fresh/compacted session launches already warm.
+pub fn build_sbr_handoff(
+    thread: &Thread,
+    root: Option<&Path>,
+    lsp_errors: &[String],
+    shadow: Option<&crate::shadow_verifier::ShadowVerifyResult>,
+) -> String {
+    let mut out = vec![format!(
+        "@SBR/1 thread={} turns={}",
+        thread.id,
+        thread.turn_history.len()
+    )];
+
+    if let Some(goal) = thread.blocks.iter().rev().find_map(|b| match b {
+        Block::User(msg) if !msg.text.trim().is_empty() => Some(msg.text.trim().to_string()),
+        _ => None,
+    }) {
+        let clamped = clamp_summary(goal.replace('\n', " "), 1_200);
+        out.push(format!("!GOAL {clamped}"));
+    }
+
+    if !thread.plan.is_empty() {
+        out.push("!PLAN".to_owned());
+        for (step, label) in &thread.plan {
+            let code = match step {
+                Step::Done => "1",
+                Step::Doing => "~",
+                Step::Todo => "0",
+            };
+            out.push(format!("{code}|{}", label.trim()));
+        }
+    }
+
+    if let Some(res) = shadow {
+        let status = match &res.status {
+            crate::shadow_verifier::ShadowVerifyStatus::Passed => "PASS".to_owned(),
+            crate::shadow_verifier::ShadowVerifyStatus::Failed { error_count, .. } => {
+                format!("FAIL({error_count})")
+            }
+            crate::shadow_verifier::ShadowVerifyStatus::NoOracle => "NO_ORACLE".to_owned(),
+            crate::shadow_verifier::ShadowVerifyStatus::InfraFault { .. } => "INFRA".to_owned(),
+        };
+        out.push(format!(
+            "!VERIFY orc={} status={} ms={}",
+            res.check_name.replace(' ', "_"),
+            status,
+            res.duration_ms
+        ));
+    }
+
+    let mut dead_sigs = Vec::new();
+    for block in thread.blocks.iter().rev() {
+        if let Block::Tool(call) = block
+            && call.status == crate::agent::Status::Failed
+        {
+            let sig = format!(
+                "{:?}:{}",
+                call.kind,
+                clamp_summary(call.title.replace('\n', " "), 90)
+            );
+            if !dead_sigs.contains(&sig) {
+                dead_sigs.push(sig);
+                if dead_sigs.len() >= 6 {
+                    break;
+                }
+            }
+        }
+    }
+    if !dead_sigs.is_empty() {
+        out.push("-DEAD".to_owned());
+        for sig in dead_sigs {
+            out.push(sig);
+        }
+    }
+
+    let mut ledger = Vec::new();
+    let mut hot_paths: Vec<PathBuf> = Vec::new();
+    for diff in thread.turn_diffs.iter().rev() {
+        for f in &diff.files {
+            if !hot_paths.contains(&f.path) {
+                hot_paths.push(f.path.clone());
+                ledger.push(format!("M {} +{} -{}", f.path.display(), f.adds, f.dels));
+            }
+            if hot_paths.len() >= 10 {
+                break;
+            }
+        }
+        if hot_paths.len() >= 10 {
+            break;
+        }
+    }
+    if ledger.is_empty()
+        && let Some(r) = root
+        && let Some(diff_summary) = codebase_index::summarize_git_diff(r, 1_400)
+    {
+        out.push("!PATCH_LEDGER".to_owned());
+        out.push(diff_summary);
+    } else if !ledger.is_empty() {
+        out.push("!PATCH_LEDGER".to_owned());
+        out.extend(ledger);
+    }
+
+    if hot_paths.is_empty() {
+        for block in thread.blocks.iter().rev() {
+            if let Block::Tool(call) = block {
+                for p in tool_paths(call) {
+                    if !hot_paths.contains(&p) {
+                        hot_paths.push(p);
+                        if hot_paths.len() >= MAX_HOT_FILES {
+                            break;
+                        }
+                    }
+                }
+            }
+            if hot_paths.len() >= MAX_HOT_FILES {
+                break;
+            }
+        }
+    }
+
+    let active_errors: Vec<&str> = lsp_errors
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(8)
+        .collect();
+    if !active_errors.is_empty() {
+        out.push("!LSP_ERR".to_owned());
+        out.extend(active_errors.into_iter().map(str::to_owned));
+    }
+
+    let mut joined = out.join("\n");
+    if let Some(r) = root
+        && !hot_paths.is_empty()
+        && joined.len() + 256 < MAX_SBR_BYTES
+    {
+        let mut hot_sec = String::from("\n!HOT_WORKING_SET");
+        for rel in hot_paths.into_iter().take(MAX_HOT_FILES) {
+            let abs = if rel.is_absolute() {
+                rel.clone()
+            } else {
+                r.join(&rel)
+            };
+            let Ok(text) = std::fs::read_to_string(&abs) else {
+                continue;
+            };
+            if text.len() > 256 * 1024 {
+                continue;
+            }
+            let display_rel = rel
+                .strip_prefix(r)
+                .unwrap_or(rel.as_path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut chunk = format!("\n>>> {display_rel}");
+            for (idx, line) in text.lines().take(MAX_HOT_LINES_PER_FILE).enumerate() {
+                chunk.push_str(&format!("\n{}#{}|{}", idx + 1, sbr_line_hash_2(line), line));
+            }
+            if joined.len() + hot_sec.len() + chunk.len() > MAX_SBR_BYTES {
+                break;
+            }
+            hot_sec.push_str(&chunk);
+        }
+        if hot_sec.len() > "\n!HOT_WORKING_SET".len() {
+            joined.push_str(&hot_sec);
+        }
+    }
+
+    clamp_summary(joined, MAX_SBR_BYTES)
 }
 
 fn tool_paths(call: &ToolCall) -> Vec<PathBuf> {
@@ -335,5 +532,83 @@ mod tests {
         assert!(brief.contains("- [ ] Run cargo test"));
         assert!(brief.contains("error E00010"));
         assert!(!brief.contains("error E00011"));
+    }
+
+    #[test]
+    fn tool_output_bytes_uses_line_delta_for_large_files_and_ttl_cliff_works() {
+        let mut old = String::with_capacity(260_000);
+        for i in 0..4_000 {
+            old.push_str(&format!("fn f_{i:04}() -> usize {{ {i} }}\n"));
+        }
+        let new = old.replacen("-> usize { 2000 }", "-> usize { 2001 }", 1);
+        let call = ToolCall {
+            id: "e1".into(),
+            title: "Edit huge.rs".into(),
+            kind: Kind::Edit,
+            status: Status::Done,
+            diffs: vec![FileDiff {
+                path: PathBuf::from("huge.rs"),
+                old: Some(old),
+                new,
+            }],
+            output: String::new(),
+            locations: vec![PathBuf::from("huge.rs")],
+            subagent: None,
+        };
+        assert!(tool_output_bytes(&call) < 200);
+
+        let now = 1_000_000;
+        assert!(!should_fold_on_ttl_cliff(Some(now - 60_000), now, 50_000));
+        assert!(!should_fold_on_ttl_cliff(Some(now - 400_000), now, 10_000));
+        assert!(should_fold_on_ttl_cliff(Some(now - 300_000), now, 25_000));
+    }
+
+    #[test]
+    fn build_sbr_handoff_emits_compact_register_and_hot_working_set() {
+        let dir = std::env::temp_dir().join(format!("chat-sbr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.rs"), "fn main() {\n    let ok = true;\n}\n").unwrap();
+
+        let mut thread = Thread::new(7, 0);
+        thread.blocks = vec![
+            Block::User(Message::now("Ship machine wire")),
+            Block::Tool(ToolCall {
+                id: "fail1".into(),
+                title: "Edit missing.rs".into(),
+                kind: Kind::Edit,
+                status: Status::Failed,
+                diffs: Vec::new(),
+                output: "anchor mismatch".into(),
+                locations: vec![PathBuf::from("missing.rs")],
+                subagent: None,
+            }),
+        ];
+        thread.plan = vec![(Step::Done, "CAS1".into()), (Step::Doing, "SBR1".into())];
+        thread.turn_diffs.push(crate::model::TurnDiffSummary {
+            turn_block: 0,
+            pre_tree: None,
+            post_tree: None,
+            files: vec![crate::model::TurnFileStat {
+                path: PathBuf::from("app.rs"),
+                adds: 3,
+                dels: 1,
+            }],
+        });
+
+        let sbr = build_sbr_handoff(&thread, Some(&dir), &["app.rs:2: warn".into()], None);
+        assert!(sbr.len() <= MAX_SBR_BYTES);
+        assert!(sbr.starts_with("@SBR/1 thread=7"));
+        assert!(sbr.contains("!GOAL Ship machine wire"));
+        assert!(sbr.contains("1|CAS1"));
+        assert!(sbr.contains("~|SBR1"));
+        assert!(sbr.contains("-DEAD"));
+        assert!(sbr.contains("!PATCH_LEDGER"));
+        assert!(sbr.contains("M app.rs +3 -1"));
+        assert!(sbr.contains("!HOT_WORKING_SET"));
+        assert!(sbr.contains(">>> app.rs"));
+        assert!(sbr.contains("#"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

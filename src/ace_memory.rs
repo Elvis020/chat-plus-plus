@@ -469,57 +469,68 @@ pub fn reflect_high_signal_turn(
         return 0;
     }
 
+    let existing = store.load_ace_bullets(&project_root).unwrap_or_default();
     let mut deltas = Vec::new();
+    let push_violation_delta =
+        |kind: MemoryKind, rule_text: String, deltas: &mut Vec<MemoryDelta>| {
+            let id = bullet_id(&project_root, kind, "", &rule_text);
+            if let Some(prev) = existing
+                .iter()
+                .find(|b| b.id == id && b.valid_until.is_none() && b.state == BulletState::Active)
+            {
+                // If an active rule did NOT prevent this violation, penalize it
+                // instead of inflating `helpful_count` via a colliding `Add`.
+                deltas.push(MemoryDelta::BumpHarmful { id: prev.id.clone() });
+            } else {
+                deltas.push(MemoryDelta::Add {
+                    kind,
+                    scope_glob: String::new(),
+                    rule_text,
+                    evidence_turn_id: None,
+                    auto_activate: false,
+                });
+            }
+        };
+
     if let Some((ref tag, count)) = metrics.repeated_tag
         && crate::trace_learning::is_loop_guard_tag(tag)
         && count >= 5
     {
-        deltas.push(MemoryDelta::Add {
-            kind: MemoryKind::AntiPattern,
-            scope_glob: String::new(),
-            rule_text: format!(
-                "Batch `{tag}` passes instead of repeating sequential `{tag}` calls."
-            ),
-            evidence_turn_id: None,
-            auto_activate: false,
-        });
+        let norm_tag = tag.to_ascii_lowercase();
+        push_violation_delta(
+            MemoryKind::AntiPattern,
+            format!("Batch `{norm_tag}` passes instead of repeating sequential `{norm_tag}` calls."),
+            &mut deltas,
+        );
     }
     if metrics.oversized_run_tokens >= 2_500 {
-        deltas.push(MemoryDelta::Add {
-            kind: MemoryKind::Convention,
-            scope_glob: String::new(),
-            rule_text: "Prefer targeted test/check filters over verbose full-suite logs."
-                .to_string(),
-            evidence_turn_id: None,
-            auto_activate: false,
-        });
+        push_violation_delta(
+            MemoryKind::Convention,
+            "Prefer targeted test/check filters over verbose full-suite logs.".to_string(),
+            &mut deltas,
+        );
     }
     if metrics.oversized_edit_tokens >= 2_500 {
-        deltas.push(MemoryDelta::Add {
-            kind: MemoryKind::Convention,
-            scope_glob: String::new(),
-            rule_text: "Keep edits surgical using `ast_slice` context rather than rewriting large files."
+        push_violation_delta(
+            MemoryKind::Convention,
+            "Keep edits surgical using `ast_slice` context rather than rewriting large files."
                 .to_string(),
-            evidence_turn_id: None,
-            auto_activate: false,
-        });
+            &mut deltas,
+        );
     }
     if outcome_score <= -0.4 && metrics.denied >= 2 {
-        deltas.push(MemoryDelta::Add {
-            kind: MemoryKind::AntiPattern,
-            scope_glob: String::new(),
-            rule_text: "Check tool permissions or use read-only indexed tools before retrying denied commands."
+        push_violation_delta(
+            MemoryKind::AntiPattern,
+            "Check tool permissions or use read-only indexed tools before retrying denied commands."
                 .to_string(),
-            evidence_turn_id: None,
-            auto_activate: false,
-        });
+            &mut deltas,
+        );
     }
 
     if deltas.is_empty() {
         return 0;
     }
 
-    let existing = store.load_ace_bullets(&project_root).unwrap_or_default();
     let day_cutoff = now_ms.saturating_sub(86_400_000);
     let recent_staged = existing
         .iter()
@@ -557,7 +568,11 @@ pub fn record_verifier_observation(
     now_ms: i64,
 ) {
     let project_root = root.to_string_lossy().into_owned();
-    if project_root.trim().is_empty() || check_name.trim().is_empty() {
+    let trimmed = check_name.trim();
+    if project_root.trim().is_empty()
+        || trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("diagnostics")
+    {
         return;
     }
     let manifest_hash = compute_manifest_hash(root);
@@ -800,10 +815,51 @@ fn clean_user_rule_text(raw: &str) -> String {
 }
 
 fn split_sentences(text: &str) -> Vec<&str> {
-    text.split(['.', '!', '\n'])
-        .map(str::trim)
-        .filter(|s| s.len() >= 12)
-        .collect()
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        let is_break = match ch {
+            b'!' | b'\n' => true,
+            b'.' => {
+                // Do not split inside URLs or dotted filenames/extensions (`foo.rs`, `github.com`).
+                let next_is_ws_or_end = i + 1 >= bytes.len() || bytes[i + 1].is_ascii_whitespace();
+                let prev_is_dot = i > 0 && bytes[i - 1] == b'.';
+                next_is_ws_or_end && !prev_is_dot
+            }
+            _ => false,
+        };
+        if is_break {
+            let slice = text[start..i].trim();
+            if slice.len() >= 12 {
+                out.push(slice);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = text[start..].trim();
+    if tail.len() >= 12 {
+        out.push(tail);
+    }
+    out
+}
+
+fn is_deictic_fragment(lower: &str) -> bool {
+    [
+        "don't like this",
+        "don't like what you have",
+        "do not like this",
+        "let's go with option",
+        "beside the date",
+        "far right, like beside",
+        "this color in light mode",
+        "completely re-design this",
+    ]
+    .iter()
+    .any(|frag| lower.contains(frag))
 }
 
 /// Extract a durable user preference, correction, or architectural decision from
@@ -899,6 +955,9 @@ pub fn extract_standing_rule(user_text: &str) -> Option<(MemoryKind, String)> {
         .any(|needle| lower.contains(needle));
 
         if !is_anti && !is_decision && !is_convention {
+            continue;
+        }
+        if is_deictic_fragment(&lower) {
             continue;
         }
         if sentence.ends_with('?') && !is_anti && !lower.contains("make sure") && !lower.contains("always ") {
@@ -1387,5 +1446,68 @@ mod tests {
         let enriched = append_tier3_rules("Base review prompt".into(), &matched);
         assert!(enriched.contains("Path-scoped project rules:"));
         assert!(enriched.contains("[migrations/*.sql] Never edit already-released SQL migrations."));
+    }
+
+    #[test]
+    fn standing_rule_skips_deictic_fragments_and_preserves_urls() {
+        assert!(extract_standing_rule("I don't like what you have").is_none());
+        assert!(extract_standing_rule("let's go with option 1").is_none());
+        assert!(extract_standing_rule("don't like this color in light mode").is_none());
+        let (_, rule) = extract_standing_rule(
+            "Always follow the layout spec in https://github.com/org/repo/docs.md for cards.",
+        )
+        .expect("concrete rule with URL should extract");
+        assert!(
+            rule.contains("https://github.com/org/repo/docs.md"),
+            "URL must not be split at dots: {rule}"
+        );
+    }
+
+    #[test]
+    fn reflect_penalizes_repeated_active_violation_instead_of_bumping_helpful() {
+        let dir = std::env::temp_dir().join(format!("chat-ace-penalty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::store::Store::open_in(&dir).unwrap();
+        let root = dir.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+
+        let rule_text = "Prefer targeted test/check filters over verbose full-suite logs.";
+        let active = AceBullet {
+            id: bullet_id(&root_str, MemoryKind::Convention, "", rule_text),
+            project_root: root_str.clone(),
+            kind: MemoryKind::Convention,
+            scope_glob: String::new(),
+            rule_text: rule_text.into(),
+            evidence_turn_id: None,
+            manifest_hash: compute_manifest_hash(&root),
+            helpful_count: 1,
+            harmful_count: 0,
+            state: BulletState::Active,
+            valid_from: 1_000,
+            valid_until: None,
+            last_used_at: 1_000,
+        };
+        store.upsert_ace_bullet(&active).unwrap();
+
+        let metrics = crate::trace_learning::TurnMetrics {
+            oversized_run_tokens: 4_000,
+            ..Default::default()
+        };
+        reflect_high_signal_turn(&store, &root, &metrics, 0.5, 2_000);
+        let after = store.load_ace_bullets(&root_str).unwrap();
+        let updated = after.iter().find(|b| b.id == active.id).unwrap();
+        assert_eq!(updated.helpful_count, 1, "must not inflate helpful_count on repeat violation");
+        assert_eq!(updated.harmful_count, 1, "must bump harmful_count when active rule fails");
+
+        // Bogus `diagnostics` check name must never be inserted.
+        record_verifier_observation(&store, &root, "diagnostics", true, 3_000);
+        let after_diag = store.load_ace_bullets(&root_str).unwrap();
+        assert!(
+            !after_diag.iter().any(|b| b.rule_text.contains("`diagnostics`")),
+            "vacuous diagnostics check must not enter ACE memory"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

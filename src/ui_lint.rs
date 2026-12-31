@@ -69,6 +69,18 @@ impl UiLintFinding {
             self.file, self.line, self.rule, self.message, self.fix_hint
         )
     }
+
+    /// Machine-compact JSONL diagnostic tuple for `#DIAG1` repair prompts.
+    pub fn to_diag_ir_json(&self) -> String {
+        serde_json::json!({
+            "f": self.file,
+            "l": self.line,
+            "c": self.rule,
+            "m": self.message,
+            "h": self.fix_hint,
+        })
+        .to_string()
+    }
 }
 
 const LOCAL_OXLINT_ARGS: &[&str] = &["--quiet"];
@@ -131,6 +143,9 @@ pub fn lint_touched_files(
         } else if is_canvas_screen_file(&rel) {
             findings.extend(lint_canvas_html(&rel, &source, tier));
         }
+    }
+    if tier == UiLintTier::All {
+        findings.extend(crate::ui_creativity::lint_anti_slop(root, touched_files));
     }
     findings
 }

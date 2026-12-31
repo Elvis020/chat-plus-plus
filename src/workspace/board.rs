@@ -608,6 +608,8 @@ impl Workspace {
             Some(res) => match res.status {
                 crate::shadow_verifier::ShadowVerifyStatus::Passed => (true, false),
                 crate::shadow_verifier::ShadowVerifyStatus::Failed { .. } => (false, true),
+                crate::shadow_verifier::ShadowVerifyStatus::NoOracle
+                | crate::shadow_verifier::ShadowVerifyStatus::InfraFault { .. } => (false, false),
             },
             None => (false, false),
         };

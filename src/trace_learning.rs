@@ -180,7 +180,10 @@ fn format_duration(ms: u64) -> String {
 /// True for tool tags that indicate potential edit/command thrashing rather
 /// than normal read-only exploration (`read`, `srch`, `web`, `think`, `out`).
 pub fn is_loop_guard_tag(tag: &str) -> bool {
-    matches!(tag, "edit" | "run" | "del" | "move")
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "edit" | "run" | "del" | "move"
+    )
 }
 
 /// Build [`TurnMetrics`] from a completed `TurnRecord` and its step spans.
@@ -848,5 +851,17 @@ mod tests {
         assert!(md_after.contains("### [x] [HIGH] Auto-handoff earlier when per-turn cache reads spike"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loop_guard_tag_is_case_insensitive() {
+        assert!(is_loop_guard_tag("edit"));
+        assert!(is_loop_guard_tag("Edit"));
+        assert!(is_loop_guard_tag("RUN"));
+        assert!(is_loop_guard_tag("Run"));
+        assert!(is_loop_guard_tag("Del"));
+        assert!(is_loop_guard_tag("Move"));
+        assert!(!is_loop_guard_tag("Read"));
+        assert!(!is_loop_guard_tag("Search"));
     }
 }

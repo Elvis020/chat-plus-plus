@@ -3728,14 +3728,87 @@ impl Thread {
     }
 }
 
+/// O(N) line-oriented delta helper used when `old.len() + new.len() > 200_000`
+/// so a small edit inside a large file reports true changed bytes/lines instead
+/// of the entire file twice.
+fn fast_large_line_diff(old: &str, new: &str) -> (usize, usize, usize) {
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
+
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0;
+    let old_rem = old_lines.len() - prefix;
+    let new_rem = new_lines.len() - prefix;
+    while suffix < old_rem
+        && suffix < new_rem
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mid_old = &old_lines[prefix..old_lines.len() - suffix];
+    let mid_new = &new_lines[prefix..new_lines.len() - suffix];
+    let mid_old_bytes: usize = mid_old.iter().map(|s| s.len()).sum();
+    let mid_new_bytes: usize = mid_new.iter().map(|s| s.len()).sum();
+
+    if mid_old.is_empty() && mid_new.is_empty() {
+        return (0, 0, 0);
+    }
+
+    if mid_old_bytes.saturating_add(mid_new_bytes) <= 200_000 {
+        let old_slice = mid_old.concat();
+        let new_slice = mid_new.concat();
+        use similar::ChangeTag;
+        return similar::TextDiff::from_lines(old_slice.as_str(), new_slice.as_str())
+            .iter_all_changes()
+            .fold((0, 0, 0), |(adds, dels, bytes), c| match c.tag() {
+                ChangeTag::Insert => (adds + 1, dels, bytes + c.value().len()),
+                ChangeTag::Delete => (adds, dels + 1, bytes + c.value().len()),
+                ChangeTag::Equal => (adds, dels, bytes),
+            });
+    }
+
+    // Fallback for huge middle hunks: line-frequency multiset delta.
+    let mut counts: std::collections::HashMap<&str, isize> =
+        std::collections::HashMap::with_capacity(mid_old.len().max(mid_new.len()));
+    for &line in mid_old {
+        *counts.entry(line).or_insert(0) -= 1;
+    }
+    for &line in mid_new {
+        *counts.entry(line).or_insert(0) += 1;
+    }
+    let mut adds = 0usize;
+    let mut dels = 0usize;
+    let mut bytes = 0usize;
+    for (line, delta) in counts {
+        if delta > 0 {
+            let n = delta as usize;
+            adds += n;
+            bytes = bytes.saturating_add(line.len().saturating_mul(n));
+        } else if delta < 0 {
+            let n = (-delta) as usize;
+            dels += n;
+            bytes = bytes.saturating_add(line.len().saturating_mul(n));
+        }
+    }
+    (adds, dels, bytes)
+}
+
 /// Byte length of only the inserted and deleted lines between two texts so
 /// edit-token estimates reflect the diff hunk rather than the whole file twice.
-fn changed_diff_bytes(old: &str, new: &str) -> usize {
+pub(crate) fn changed_diff_bytes(old: &str, new: &str) -> usize {
     if old == new {
         return 0;
     }
     if old.len().saturating_add(new.len()) > 200_000 {
-        return old.len().saturating_add(new.len());
+        return fast_large_line_diff(old, new).2;
     }
     use similar::ChangeTag;
     similar::TextDiff::from_lines(old, new)
@@ -3751,7 +3824,8 @@ pub fn count(old: &str, new: &str) -> (usize, usize) {
         return (0, 0);
     }
     if old.len().saturating_add(new.len()) > 200_000 {
-        return (new.lines().count(), old.lines().count());
+        let (adds, dels, _) = fast_large_line_diff(old, new);
+        return (adds, dels);
     }
     use similar::ChangeTag;
     similar::TextDiff::from_lines(old, new).iter_all_changes().fold((0, 0), |(adds, dels), change| match change.tag() {
@@ -6674,6 +6748,28 @@ mod tests {
         assert_eq!(map.get("review_context"), Some(&1));
         assert_eq!(map.get("Read"), Some(&1));
         assert_eq!(map.get("Other"), None);
+    }
+
+    #[test]
+    fn large_file_single_line_edit_reports_true_delta() {
+        let mut old = String::with_capacity(260_000);
+        for i in 0..4_000 {
+            old.push_str(&format!(
+                "pub fn helper_{i:04}(value: usize) -> usize {{ value.saturating_add({i}) }}\n"
+            ));
+        }
+        assert!(old.len() > 250_000);
+        let new = old.replacen(
+            "value.saturating_add(2000)",
+            "value.wrapping_add(2000)",
+            1,
+        );
+        assert_eq!(count(&old, &new), (1, 1));
+        let delta_bytes = changed_diff_bytes(&old, &new);
+        assert!(
+            delta_bytes > 0 && delta_bytes < 200,
+            "expected compact single-line delta bytes, got {delta_bytes}"
+        );
     }
 }
 

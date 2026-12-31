@@ -3,9 +3,9 @@
 //! preview plus a handle that can be queried via `read_spill`.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -19,8 +19,6 @@ const QUERY_MAX_LINES: usize = 120;
 const QUERY_MAX_MATCHES: usize = 40;
 const QUERY_CONTEXT_LINES: usize = 2;
 const MAX_SPILL_FILES: usize = 64;
-
-static NEXT_SPILL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Compact summary returned when an output is spilled to disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,37 +58,17 @@ pub fn is_valid_handle(handle: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn sanitize_label(label: &str) -> String {
-    let mut out: String = label
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(24)
-        .collect();
-    while out.ends_with('_') {
-        out.pop();
-    }
-    if out.is_empty() {
-        "out".to_owned()
-    } else {
-        out
-    }
+/// Compute a deterministic SHA-256 content-addressed handle (`cas_<12hex>`).
+pub fn cas_handle(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let encoded = hex::encode(digest);
+    format!("cas_{}", &encoded[..12])
 }
 
-fn next_handle(label: &str) -> String {
-    let seq = NEXT_SPILL_ID.fetch_add(1, Ordering::Relaxed);
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let prefix = sanitize_label(label);
-    format!("{prefix}_{seq:02}_{pid}_{ts}")
+/// Short 10-hex SHA-256 digest used for `=304` dedup receipts and `$B<hash>` headers.
+pub fn content_hash_10(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    hex::encode(digest)[..10].to_owned()
 }
 
 fn truncate_preview_line(line: &str) -> String {
@@ -160,21 +138,26 @@ fn prune_old_spills(dir: &Path, keep: usize) {
     }
 }
 
-fn spill_text_in(dir: &Path, label: &str, text: &str) -> SpillSummary {
+fn spill_text_in(dir: &Path, _label: &str, text: &str) -> SpillSummary {
     let total_bytes = text.len();
     let total_lines = text.lines().count();
     let est_tokens = total_bytes.div_ceil(4);
-    let handle = next_handle(label);
+    let handle = cas_handle(text);
 
     let write_err = match std::fs::create_dir_all(dir) {
         Ok(()) => {
             let path = dir.join(format!("{handle}.txt"));
-            match std::fs::write(&path, text) {
-                Ok(()) => {
-                    prune_old_spills(dir, MAX_SPILL_FILES);
-                    None
+            // Content-addressed dedup: skip rewriting if this exact blob already exists.
+            if path.is_file() {
+                None
+            } else {
+                match std::fs::write(&path, text) {
+                    Ok(()) => {
+                        prune_old_spills(dir, MAX_SPILL_FILES);
+                        None
+                    }
+                    Err(e) => Some(e),
                 }
-                Err(e) => Some(e),
             }
         }
         Err(e) => Some(e),
@@ -227,7 +210,7 @@ pub fn spill_if_large_with_threshold(label: &str, text: &str, threshold_bytes: u
         );
     }
     format!(
-        "[output spilled: handle={} bytes={} lines={} est_tokens={}]\n{}",
+        "!SP handle={} B={} L={} tok={}\n{}",
         summary.handle, summary.total_bytes, summary.total_lines, summary.est_tokens, summary.preview
     )
 }
@@ -476,6 +459,21 @@ mod tests {
             .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("txt"))
             .count();
         assert_eq!(count, MAX_SPILL_FILES);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cas_handle_deduplicates_identical_payloads_and_separates_distinct_ones() {
+        let base = std::env::temp_dir().join(format!("chat-spill-cas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let a1 = spill_text_in(&base, "first", "payload-alpha\n".repeat(1000).as_str());
+        let a2 = spill_text_in(&base, "second", "payload-alpha\n".repeat(1000).as_str());
+        let b = spill_text_in(&base, "third", "payload-beta\n".repeat(1000).as_str());
+
+        assert!(a1.handle.starts_with("cas_"));
+        assert_eq!(a1.handle, a2.handle, "identical payloads must share one CAS handle");
+        assert_ne!(a1.handle, b.handle, "distinct payloads must have distinct CAS handles");
 
         let _ = std::fs::remove_dir_all(&base);
     }
