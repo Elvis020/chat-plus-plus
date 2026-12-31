@@ -35,8 +35,30 @@ pub struct HandyModel {
     pub streaming_hint: bool,
 }
 
+fn is_tinyasr_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.ends_with(".tzf") || lower.ends_with(".tzf.gz")
+}
+
+fn is_supported_model_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.ends_with(".gguf") || is_tinyasr_filename(&lower)
+}
+
 impl HandyModel {
     pub fn display_name(&self) -> String {
+        if is_tinyasr_filename(&self.filename) {
+            let stem = self
+                .filename
+                .strip_suffix(".gz")
+                .or_else(|| self.filename.strip_suffix(".GZ"))
+                .unwrap_or(&self.filename);
+            let stem = stem
+                .strip_suffix(".tzf")
+                .or_else(|| stem.strip_suffix(".TZF"))
+                .unwrap_or(stem);
+            return format!("TinyASR ({stem})");
+        }
         let stem = self
             .filename
             .strip_suffix(".gguf")
@@ -78,21 +100,47 @@ fn model_priority(filename: &str) -> (u8, String) {
         1
     } else if lower.contains("whisper") || lower.contains("qwen3-asr") || lower.contains("canary") {
         2
+    } else if is_tinyasr_filename(&lower) {
+        3
     } else if lower.contains("fluid-speech") {
         // Requires opt-in Fluid build in Handy; try after standard models unless explicitly chosen.
-        4
+        5
     } else {
-        3
+        4
     };
     (rank, lower)
 }
 
 fn is_streaming_hint(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
-    lower.contains("parakeet") || lower.contains("nemotron") || lower.contains("streaming")
+    lower.contains("parakeet")
+        || lower.contains("nemotron")
+        || lower.contains("streaming")
+        || is_tinyasr_filename(&lower)
 }
 
-/// Discover downloaded GGUF speech models from Handy's App Support dir and HF cache.
+fn collect_models_in_dir(dir: &Path, seen: &mut HashSet<String>, found: &mut Vec<HandyModel>) {
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for file in files.flatten() {
+        let path = file.path();
+        if path.is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && is_supported_model_filename(name)
+            && seen.insert(name.to_string())
+        {
+            found.push(HandyModel {
+                streaming_hint: is_streaming_hint(name),
+                filename: name.to_string(),
+                path,
+            });
+        }
+    }
+}
+
+/// Discover downloaded GGUF and TinyASR (`.tzf`/`.tzf.gz`) speech models from
+/// Handy's App Support dir and the HuggingFace hub cache.
 pub fn discover_models() -> Vec<HandyModel> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
@@ -100,7 +148,7 @@ pub fn discover_models() -> Vec<HandyModel> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
 
-    // 1. HuggingFace hub cache (`~/.cache/huggingface/hub/models--*/snapshots/*/*.gguf`)
+    // 1. HuggingFace hub cache (`~/.cache/huggingface/hub/models--*/snapshots/*/[models/]*.{gguf,tzf,tzf.gz}`)
     let hf_hub = home.join(".cache/huggingface/hub");
     if let Ok(entries) = std::fs::read_dir(&hf_hub) {
         for repo in entries.flatten() {
@@ -109,43 +157,18 @@ pub fn discover_models() -> Vec<HandyModel> {
                 continue;
             };
             for rev in revs.flatten() {
-                let Ok(files) = std::fs::read_dir(rev.path()) else {
-                    continue;
-                };
-                for file in files.flatten() {
-                    let path = file.path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("gguf")
-                        && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                        && seen.insert(name.to_string())
-                    {
-                        found.push(HandyModel {
-                            streaming_hint: is_streaming_hint(name),
-                            filename: name.to_string(),
-                            path,
-                        });
-                    }
-                }
+                let rev_path = rev.path();
+                collect_models_in_dir(&rev_path, &mut seen, &mut found);
+                // TinyASR packs live under `models/*.tzf.gz` inside the HF snapshot.
+                collect_models_in_dir(&rev_path.join("models"), &mut seen, &mut found);
             }
         }
     }
 
-    // 2. Handy's App Support models directory (`~/Library/Application Support/com.pais.handy/models/*.gguf`)
+    // 2. Handy's App Support models directory (`~/Library/Application Support/com.pais.handy/models/`)
     let app_models = home.join("Library/Application Support/com.pais.handy/models");
-    if let Ok(files) = std::fs::read_dir(&app_models) {
-        for file in files.flatten() {
-            let path = file.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("gguf")
-                && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && seen.insert(name.to_string())
-            {
-                found.push(HandyModel {
-                    streaming_hint: is_streaming_hint(name),
-                    filename: name.to_string(),
-                    path,
-                });
-            }
-        }
-    }
+    collect_models_in_dir(&app_models, &mut seen, &mut found);
+    collect_models_in_dir(&app_models.join("models"), &mut seen, &mut found);
 
     found.sort_by_key(|m| model_priority(&m.filename));
     found
@@ -794,6 +817,35 @@ mod tests {
         // Never picks the primary model or fluid-speech.
         assert!(select_refiner_model(&[parakeet.clone(), fluid], &parakeet.path).is_none());
         assert!(select_refiner_model(&[qwen.clone()], &qwen.path).is_none());
+    }
+
+    #[test]
+    fn tinyasr_models_are_discovered_streaming_formatted_and_paired_with_refiner() {
+        assert!(is_supported_model_filename("en-ru-uk.tzf.gz"));
+        assert!(is_supported_model_filename("en-es-it-pt.tzf"));
+        assert!(is_streaming_hint("en-ru-uk.tzf.gz"));
+        assert!(!is_supported_model_filename("silero_vad.onnx.gz"));
+        assert!(!is_supported_model_filename("tinypar.tpar.gz"));
+
+        let tiny = HandyModel {
+            filename: "en-ru-uk.tzf.gz".into(),
+            path: PathBuf::from("/models/en-ru-uk.tzf.gz"),
+            streaming_hint: is_streaming_hint("en-ru-uk.tzf.gz"),
+        };
+        assert_eq!(tiny.display_name(), "TinyASR (en-ru-uk)");
+        assert!(model_priority("parakeet-unified-en-0.6b-Q8_0.gguf") < model_priority(&tiny.filename));
+        assert!(model_priority(&tiny.filename) < model_priority("fluid-speech-pro-Q8_0.gguf"));
+
+        let qwen = HandyModel {
+            filename: "Qwen3-ASR-1.7B-Q8_0.gguf".into(),
+            path: PathBuf::from("/models/qwen.gguf"),
+            streaming_hint: false,
+        };
+        let picked = select_refiner_model(&[tiny.clone(), qwen], &tiny.path);
+        assert_eq!(
+            picked.as_ref().map(|m| m.filename.as_str()),
+            Some("Qwen3-ASR-1.7B-Q8_0.gguf")
+        );
     }
 
     #[test]

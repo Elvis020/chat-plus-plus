@@ -662,6 +662,9 @@ pub struct Thread {
     pub plan: Vec<(Step, String)>,
     /// Context window use in tokens: used, size.
     pub usage: Option<(u64, u64)>,
+    /// Whether `usage` came directly from an ACP `UsageUpdate` event rather than
+    /// a `TurnUsage` fallback.
+    usage_from_protocol: bool,
     /// What the session has cost so far, and in what currency, when the agent says.
     pub cost: Option<(f64, String)>,
     /// The slash commands the agent offers: name and description.
@@ -834,6 +837,7 @@ impl Thread {
             settings: Vec::new(),
             plan: Vec::new(),
             usage: None,
+            usage_from_protocol: false,
             cost: None,
             commands: Vec::new(),
             problem: None,
@@ -926,6 +930,17 @@ impl Thread {
     }
     /// Nothing said in it yet: a new thread. One saved but not read back
     /// has blocks, they just aren't here.
+    /// Inferred context window size (in tokens) from the currently selected model,
+    /// used when an adapter has not yet streamed an ACP `UsageUpdate` snapshot.
+    pub fn inferred_context_window(&self) -> Option<u64> {
+        let model = self
+            .settings
+            .iter()
+            .find(|s| s.role == crate::agent::Role::Model)
+            .map(|s| s.current_name())?;
+        Some(inferred_context_window(Some(model)))
+    }
+
     pub fn is_blank(&self) -> bool {
         !self.unloaded && self.blocks.is_empty()
     }
@@ -1720,9 +1735,31 @@ impl Thread {
                 }
             }
             Event::Plan(plan) => self.plan = plan,
-            Event::Settings(settings) => self.settings = settings,
+            Event::Settings(settings) => {
+                // Keep per-model effort defaults fresh when switching models updates config options.
+                if let Some(effort) = settings.iter().find(|s| s.role == crate::agent::Role::Effort) {
+                    let prev_model = self
+                        .settings
+                        .iter()
+                        .find(|s| s.role == crate::agent::Role::Model)
+                        .map(|s| s.current.as_str());
+                    let next_model = settings
+                        .iter()
+                        .find(|s| s.role == crate::agent::Role::Model)
+                        .map(|s| s.current.as_str());
+                    if prev_model != next_model {
+                        if let Some(slot) = self.defaults.iter_mut().find(|(id, _)| *id == effort.id) {
+                            slot.1 = effort.current.clone();
+                        } else {
+                            self.defaults.push((effort.id.clone(), effort.current.clone()));
+                        }
+                    }
+                }
+                self.settings = settings;
+            }
             Event::Usage { used, size, cost } => {
                 self.usage = Some((used, size));
+                self.usage_from_protocol = true;
                 if let Some((amount, _)) = &cost {
                     // The agent reports what the session has cost in all. A
                     // reopened session may count again from nothing.
@@ -1731,7 +1768,18 @@ impl Thread {
                     self.cost = cost;
                 }
             }
-            Event::TurnUsage(spent) => self.turn_spent = Some(spent),
+            Event::TurnUsage(spent) => {
+                if !self.usage_from_protocol && spent.tokens.total() > 0 {
+                    let model = self
+                        .settings
+                        .iter()
+                        .find(|s| s.role == crate::agent::Role::Model)
+                        .map(|s| s.current_name())
+                        .or_else(|| spent.models.first().map(|(m, _)| m.as_str()));
+                    self.usage = Some((spent.tokens.total(), inferred_context_window(model)));
+                }
+                self.turn_spent = Some(spent);
+            }
             // Limits are the account's, not the thread's: the workspace keeps them.
             Event::RateLimit(_) => {}
             Event::Commands(commands) => self.commands = commands,
@@ -4603,6 +4651,28 @@ fn digest_with(
     out
 }
 
+/// Fallback context window size (in tokens) for adapters that report per-turn
+/// `PromptResponse.usage` without streaming ACP `UsageUpdate` snapshots.
+fn inferred_context_window(model: Option<&str>) -> u64 {
+    let m = model.unwrap_or("").to_ascii_lowercase();
+    if m.contains("grok") {
+        if m.contains("4.20") || m.contains("4.3") {
+            return 1_000_000;
+        }
+        if m.contains("4.7") || m.contains("4.6") || m.contains("4.5") {
+            return 500_000;
+        }
+        return 256_000;
+    }
+    if m.contains("gemini") {
+        return 1_000_000;
+    }
+    if m.contains("gpt-5") || m.contains("codex") {
+        return 400_000;
+    }
+    200_000
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5850,6 +5920,41 @@ mod tests {
             assert!(is_image_path(Path::new(&format!("shot.{ext}"))));
         }
         assert!(!is_image_path(Path::new("src/main.rs")));
+    }
+
+    #[test]
+    fn turn_usage_populates_context_snapshot_when_adapter_omits_usage_update() {
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.apply(Event::Settings(vec![crate::agent::Setting {
+            id: "model".into(),
+            name: "Model".into(),
+            role: crate::agent::Role::Model,
+            current: "grok-4.7".into(),
+            choices: vec![crate::agent::Choice {
+                id: "grok-4.7".into(),
+                name: "Grok 4.7".into(),
+                detail: None,
+            }],
+        }]));
+        t.apply(Event::TurnUsage(crate::agent::TurnUsage {
+            tokens: crate::agent::Tokens {
+                input: 12_000,
+                output: 1_500,
+                cache_read: 4_000,
+                cache_write: 0,
+            },
+            models: Vec::new(),
+        }));
+        assert_eq!(t.usage, Some((17_500, 500_000)));
+
+        // A protocol UsageUpdate takes precedence over subsequent TurnUsage fallbacks.
+        t.apply(Event::Usage { used: 30_000, size: 500_000, cost: None });
+        t.apply(Event::TurnUsage(crate::agent::TurnUsage {
+            tokens: crate::agent::Tokens { input: 5_000, ..Default::default() },
+            models: Vec::new(),
+        }));
+        assert_eq!(t.usage, Some((30_000, 500_000)));
     }
 
     #[test]

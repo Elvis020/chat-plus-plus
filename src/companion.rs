@@ -52,10 +52,17 @@ pub struct CompanionRepoStatus {
 type StatusKey = (PathBuf, Option<String>, Option<(u64, u32)>);
 
 static STATUS_CACHE: OnceLock<Mutex<HashMap<StatusKey, CompanionRepoStatus>>> = OnceLock::new();
+/// Last-known status per canonical root so git refreshes revalidate silently in the
+/// background without flickering pills back to `Warming`.
+static LAST_KNOWN_STATUS: OnceLock<Mutex<HashMap<PathBuf, CompanionRepoStatus>>> = OnceLock::new();
 static INDEXING_DOCS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 fn status_cache() -> &'static Mutex<HashMap<StatusKey, CompanionRepoStatus>> {
     STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_known_status() -> &'static Mutex<HashMap<PathBuf, CompanionRepoStatus>> {
+    LAST_KNOWN_STATUS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn indexing_docs_set() -> &'static Mutex<HashSet<PathBuf>> {
@@ -99,6 +106,26 @@ pub fn cached_status_nonblocking(root: &Path) -> Option<CompanionRepoStatus> {
     cached
 }
 
+/// Stale-while-revalidate status lookup for UI rendering.
+///
+/// Returns `(status_to_display, needs_background_refresh)`:
+/// - Exact cache hit -> `(Some(fresh), false)`
+/// - Invalidated or HEAD/docs changed after a previous scan -> `(Some(last_known), true)`
+///   so the pill stays stable instead of flickering back to `Warming` on git refreshes.
+/// - Never scanned yet -> `(None, true)` (caller renders `Warming` and spawns warm-up).
+pub fn cached_status_for_ui(root: &Path) -> (Option<CompanionRepoStatus>, bool) {
+    if let Some(fresh) = cached_status_nonblocking(root) {
+        return (Some(fresh), false);
+    }
+    let key_root = cache_root_key(root);
+    let fallback = last_known_status()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key_root)
+        .cloned();
+    (fallback, true)
+}
+
 pub fn warm_companion_sync(root: &Path) -> CompanionRepoStatus {
     let pack = crate::context_pack::cached_context_pack(root);
     let stack = extract_stack_label(&pack.summary);
@@ -134,16 +161,26 @@ pub fn warm_companion_sync(root: &Path) -> CompanionRepoStatus {
     };
 
     if !indexing {
+        let key_root = cache_root_key(root);
         let key = (
-            cache_root_key(root),
+            key_root.clone(),
             crate::context_pack::read_head_sha(root),
             crate::codebase_index::latest_docs_mtime_key(root),
         );
-        let mut guard = status_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_STATUS_CACHE_ENTRIES && !guard.contains_key(&key) {
-            guard.clear();
+        {
+            let mut guard = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_STATUS_CACHE_ENTRIES && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(key, status.clone());
         }
-        guard.insert(key, status.clone());
+        {
+            let mut last = last_known_status().lock().unwrap_or_else(|e| e.into_inner());
+            if last.len() >= MAX_STATUS_CACHE_ENTRIES && !last.contains_key(&key_root) {
+                last.clear();
+            }
+            last.insert(key_root, status.clone());
+        }
     }
 
     status
@@ -1737,5 +1774,25 @@ mod tests {
                 drift_pct: 0
             }
         );
+    }
+
+    #[test]
+    fn cached_status_for_ui_keeps_last_known_status_across_invalidation() {
+        let ws = TempDir::new("swr-no-flicker");
+        ws.write("Cargo.toml", "[package]\nname = \"swr\"\nversion = \"0.1.0\"\n");
+        ws.write("src/lib.rs", "pub fn alpha() {}\n");
+        ws.write(".codebase-indexer/docs/architecture.md", "# Arch\n");
+
+        // Before first warm: no last-known status yet, needs warm-up.
+        assert_eq!(cached_status_for_ui(ws.path()), (None, true));
+
+        let first = warm_companion_sync(ws.path());
+        assert_eq!(cached_status_for_ui(ws.path()), (Some(first.clone()), false));
+
+        // Git refresh calls `invalidate_companion`: exact cache clears, but UI keeps
+        // showing the last-known status while scheduling a silent background refresh.
+        invalidate_companion(ws.path());
+        assert!(cached_status_nonblocking(ws.path()).is_none());
+        assert_eq!(cached_status_for_ui(ws.path()), (Some(first), true));
     }
 }

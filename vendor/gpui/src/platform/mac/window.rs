@@ -20,7 +20,7 @@ use cocoa::{
     },
     base::{id, nil},
     foundation::{
-        NSArray, NSAutoreleasePool, NSDictionary, NSFastEnumeration, NSInteger, NSNotFound,
+        NSArray, NSAutoreleasePool, NSData, NSDictionary, NSFastEnumeration, NSInteger, NSNotFound,
         NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUInteger,
         NSUserDefaults,
     },
@@ -47,7 +47,10 @@ use std::{
     path::PathBuf,
     ptr::{self, NonNull},
     rc::Rc,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use util::ResultExt;
@@ -410,6 +413,7 @@ struct MacWindowState {
     keystroke_for_do_command: Option<Keystroke>,
     do_command_handled: Option<bool>,
     external_files_dragged: bool,
+    temp_drag_files: Vec<PathBuf>,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
@@ -667,10 +671,14 @@ impl MacWindow {
                 target_screen,
             );
             assert!(!native_window.is_null());
+            let mut dragged_types = vec![NSFilenamesPboardType, ns_string("public.file-url")];
+            for (uti, _) in DRAGGED_IMAGE_TYPES {
+                dragged_types.push(ns_string(uti));
+            }
             let () = msg_send![
                 native_window,
                 registerForDraggedTypes:
-                    NSArray::arrayWithObject(nil, NSFilenamesPboardType)
+                    NSArray::arrayWithObjects(nil, &dragged_types)
             ];
             let () = msg_send![
                 native_window,
@@ -717,6 +725,7 @@ impl MacWindow {
                 keystroke_for_do_command: None,
                 do_command_handled: None,
                 external_files_dragged: false,
+                temp_drag_files: Vec::new(),
                 first_mouse: false,
                 fullscreen_restore_bounds: Bounds::default(),
                 move_tab_to_new_window_callback: None,
@@ -2358,17 +2367,38 @@ fn screen_point_to_gpui_point(this: &Object, position: NSPoint) -> Point<Pixels>
     point(px(window_x as f32), px(window_y as f32))
 }
 
+const DRAGGED_IMAGE_TYPES: &[(&str, &str)] = &[
+    ("public.png", "png"),
+    ("public.jpeg", "jpg"),
+    ("com.compuserve.gif", "gif"),
+    ("org.webmproject.webp", "webp"),
+    ("public.tiff", "tiff"),
+    ("public.heic", "heic"),
+];
+
+static NEXT_TEMP_DRAG_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn cleanup_temp_drag_files(files: &mut Vec<PathBuf>) {
+    for path in files.drain(..) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 extern "C" fn dragging_entered(this: &Object, _: Sel, dragging_info: id) -> NSDragOperation {
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    let paths = external_paths_from_event(dragging_info);
+    let (paths, mut temp_files) = external_paths_from_event(dragging_info);
     if let Some(event) =
         paths.map(|paths| PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }))
         && send_new_event(&window_state, event)
     {
-        window_state.lock().external_files_dragged = true;
+        let mut lock = window_state.lock();
+        cleanup_temp_drag_files(&mut lock.temp_drag_files);
+        lock.temp_drag_files = temp_files;
+        lock.external_files_dragged = true;
         return NSDragOperationCopy;
     }
+    cleanup_temp_drag_files(&mut temp_files);
     NSDragOperationNone
 }
 
@@ -2391,12 +2421,15 @@ extern "C" fn dragging_exited(this: &Object, _: Sel, _: id) {
         &window_state,
         PlatformInput::FileDrop(FileDropEvent::Exited),
     );
-    window_state.lock().external_files_dragged = false;
+    let mut lock = window_state.lock();
+    lock.external_files_dragged = false;
+    cleanup_temp_drag_files(&mut lock.temp_drag_files);
 }
 
 extern "C" fn perform_drag_operation(this: &Object, _: Sel, dragging_info: id) -> BOOL {
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
+    window_state.lock().temp_drag_files.clear();
     send_new_event(
         &window_state,
         PlatformInput::FileDrop(FileDropEvent::Submit { position }),
@@ -2404,21 +2437,90 @@ extern "C" fn perform_drag_operation(this: &Object, _: Sel, dragging_info: id) -
     .to_objc()
 }
 
-fn external_paths_from_event(dragging_info: *mut Object) -> Option<ExternalPaths> {
+fn external_paths_from_event(dragging_info: *mut Object) -> (Option<ExternalPaths>, Vec<PathBuf>) {
     let mut paths = SmallVec::new();
     let pasteboard: id = unsafe { msg_send![dragging_info, draggingPasteboard] };
+    if pasteboard == nil {
+        return (None, Vec::new());
+    }
+
     let filenames = unsafe { NSPasteboard::propertyListForType(pasteboard, NSFilenamesPboardType) };
-    if filenames == nil {
-        return None;
+    if filenames != nil {
+        for file in unsafe { filenames.iter() } {
+            let path = unsafe {
+                let f = NSString::UTF8String(file);
+                if f.is_null() {
+                    continue;
+                }
+                CStr::from_ptr(f).to_string_lossy().into_owned()
+            };
+            paths.push(PathBuf::from(path));
+        }
+        if !paths.is_empty() {
+            return (Some(ExternalPaths(paths)), Vec::new());
+        }
     }
-    for file in unsafe { filenames.iter() } {
-        let path = unsafe {
-            let f = NSString::UTF8String(file);
-            CStr::from_ptr(f).to_string_lossy().into_owned()
+
+    unsafe {
+        let items: id = msg_send![pasteboard, pasteboardItems];
+        if items != nil {
+            let file_url_type = ns_string("public.file-url");
+            let count: usize = msg_send![items, count];
+            for i in 0..count {
+                let item: id = msg_send![items, objectAtIndex: i];
+                let link: id = msg_send![item, stringForType: file_url_type];
+                if link == nil {
+                    continue;
+                }
+                let url: id = msg_send![class!(NSURL), URLWithString: link];
+                if url == nil {
+                    continue;
+                }
+                let resolved: id = msg_send![url, filePathURL];
+                let target_url = if resolved != nil { resolved } else { url };
+                let path: id = msg_send![target_url, path];
+                if path == nil {
+                    continue;
+                }
+                let utf8 = NSString::UTF8String(path);
+                if !utf8.is_null() {
+                    paths.push(PathBuf::from(
+                        CStr::from_ptr(utf8).to_string_lossy().into_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    if !paths.is_empty() {
+        return (Some(ExternalPaths(paths)), Vec::new());
+    }
+
+    for (uti, ext) in DRAGGED_IMAGE_TYPES {
+        let bytes = unsafe {
+            let data: id = pasteboard.dataForType(ns_string(uti));
+            if data == nil || data.length() == 0 || data.bytes().is_null() {
+                None
+            } else {
+                Some(std::slice::from_raw_parts(
+                    data.bytes() as *const u8,
+                    data.length() as usize,
+                ))
+            }
         };
-        paths.push(PathBuf::from(path))
+        if let Some(bytes) = bytes {
+            let dir = std::env::temp_dir().join("gpui-dropped-images");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let id = NEXT_TEMP_DRAG_IMAGE_ID.fetch_add(1, Ordering::Relaxed);
+                let temp_path = dir.join(format!("dropped-{}-{id}.{ext}", std::process::id()));
+                if std::fs::write(&temp_path, bytes).is_ok() {
+                    paths.push(temp_path.clone());
+                    return (Some(ExternalPaths(paths)), vec![temp_path]);
+                }
+            }
+        }
     }
-    Some(ExternalPaths(paths))
+
+    (None, Vec::new())
 }
 
 extern "C" fn conclude_drag_operation(this: &Object, _: Sel, _: id) {

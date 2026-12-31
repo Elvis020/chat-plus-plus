@@ -301,6 +301,7 @@ impl Workspace {
         let colors = palette(cx);
         let antigravity = self.antigravity_snapshot();
         let is_antigravity = self.current_agent_is_antigravity();
+        let is_grok = self.current_agent_is_grok();
         let timestamp = chrono::Utc::now();
         let now = timestamp.timestamp();
         let group = antigravity.and_then(|snapshot| snapshot.group.as_ref());
@@ -314,11 +315,15 @@ impl Workspace {
                     .map(|(limit, tone)| (limit, Some(antigravity::tone_color(tone, colors))))
             };
             (chart(five_bucket, "five_hour"), chart(weekly_bucket, "seven_day"))
+        } else if is_grok {
+            let (five, week_from_limits) = self.usage_limits();
+            let week = self.grok_weekly_limit().or(week_from_limits);
+            (five.map(|limit| (limit, None)), week.map(|limit| (limit, None)))
         } else {
             let (five, week) = self.usage_limits();
             (five.map(|limit| (limit, None)), week.map(|limit| (limit, None)))
         };
-        if five.is_none() && week.is_none() && !is_antigravity {
+        if five.is_none() && week.is_none() && !is_antigravity && !is_grok {
             return None;
         }
 
@@ -468,12 +473,116 @@ impl Workspace {
                 )
         });
 
-        let header = is_antigravity.then(|| antigravity::header(antigravity, colors, cx));
+        let header = if is_antigravity {
+            Some(antigravity::header(antigravity, colors, cx))
+        } else if is_grok {
+            let has_webview = self.grok_usage.webview.is_some();
+            Some(
+                row()
+                    .px(px(PAD))
+                    .py(px(6.))
+                    .gap(px(6.))
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(if embedded { colors.row_border } else { colors.popover_border }))
+                    .child(
+                        row()
+                            .gap(px(5.))
+                            .items_center()
+                            .child(icon(crate::icons::Glyph::Grok).size(px(12.)).text_color(rgb(colors.text)))
+                            .child(div().font_weight(FontWeight::MEDIUM).child("Grok Build")),
+                    )
+                    .child(
+                        row()
+                            .gap(px(4.))
+                            .items_center()
+                            .when(has_webview, |r| {
+                                r.child(
+                                    row()
+                                        .id("grok-usage-refresh")
+                                        .size(px(20.))
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .text_color(rgb(colors.muted))
+                                        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                        .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Refresh Grok usage").build(w, cx))
+                                        .child(icon(crate::icons::Glyph::RotateCcw).size(px(11.)))
+                                        .on_click(cx.listener(|s, _, _, cx| s.refresh_grok_usage(true, cx))),
+                                )
+                            })
+                            .child(
+                                row()
+                                    .id("grok-usage-open-dashboard")
+                                    .px(px(6.))
+                                    .h(px(20.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_size(px(crate::theme::scaled_ui(10.)))
+                                    .text_color(rgb(colors.muted))
+                                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                    .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Open grok.com in default browser").build(w, cx))
+                                    .child("Browser ↗")
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.close_usage(cx);
+                                        cx.open_url(super::grok_usage::GROK_USAGE_URL);
+                                    })),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+        let grok_connect = (is_grok && week_section.is_none()).then(|| {
+            col()
+                .px(px(PAD))
+                .py(px(8.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .text_color(rgb(colors.muted))
+                        .child("Sync once in Chat++ to show your weekly % in the status bar."),
+                )
+                .child(
+                    row()
+                        .id("grok-usage-sign-in")
+                        .h(px(26.))
+                        .px(px(10.))
+                        .justify_center()
+                        .rounded(px(6.))
+                        .bg(rgb(colors.panel))
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .cursor_pointer()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text))
+                        .hover(|s| s.bg(rgb(colors.hover)))
+                        .child("Sync weekly % in Chat++")
+                        .on_click(cx.listener(|s, _, _, cx| s.open_grok_usage_tab(cx))),
+                )
+        });
+        let grok_meta = (is_grok && week_section.is_some())
+            .then(|| self.grok_usage.snapshot.as_ref().and_then(|s| s.total_tokens.clone()))
+            .flatten()
+            .map(|total| {
+                row()
+                    .px(px(PAD))
+                    .pb(px(6.))
+                    .justify_between()
+                    .text_size(small)
+                    .text_color(rgb(colors.quiet))
+                    .child("Total this cycle")
+                    .child(total)
+            });
         let refreshing = is_antigravity && antigravity.is_some_and(|snapshot| snapshot.manual_refresh);
         let body = col()
             .relative()
             .when(refreshing, |s| s.opacity(0.35))
             .children(week_section)
+            .children(grok_meta)
+            .children(grok_connect)
             .children(week_fallback)
             .children(five_section)
             .children(five_fallback)

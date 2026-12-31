@@ -16,6 +16,60 @@ pub fn image(cx: &gpui::App) -> Option<(Vec<u8>, &'static str)> {
     })
 }
 
+/// Copy an image file at `path` onto the system clipboard so it can be pasted
+/// directly into another chat or app with ⌘V.
+pub fn copy_image(path: &std::path::Path, cx: &mut gpui::App) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|_| "Could not read image file".to_string())?;
+    let (bytes, format, uti) = prepare_copy_bytes(bytes, path)?;
+
+    #[cfg(all(target_os = "macos", not(test)))]
+    if mac::write_image(&bytes, uti) {
+        return Ok(());
+    }
+
+    #[cfg(any(not(target_os = "macos"), test))]
+    let _ = uti;
+
+    let image = gpui::Image::from_bytes(format, bytes);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+    Ok(())
+}
+
+fn prepare_copy_bytes(
+    bytes: Vec<u8>,
+    path: &std::path::Path,
+) -> Result<(Vec<u8>, gpui::ImageFormat, &'static str), String> {
+    let guessed = image::guess_format(&bytes).ok();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+
+    match (guessed, ext.as_deref()) {
+        (Some(image::ImageFormat::Png), _) | (None, Some("png")) => {
+            Ok((bytes, gpui::ImageFormat::Png, "public.png"))
+        }
+        (Some(image::ImageFormat::Jpeg), _) | (None, Some("jpg" | "jpeg")) => {
+            Ok((bytes, gpui::ImageFormat::Jpeg, "public.jpeg"))
+        }
+        (Some(image::ImageFormat::Gif), _) | (None, Some("gif")) => {
+            Ok((bytes, gpui::ImageFormat::Gif, "com.compuserve.gif"))
+        }
+        (Some(image::ImageFormat::WebP), _) | (None, Some("webp")) => {
+            Ok((bytes, gpui::ImageFormat::Webp, "org.webmproject.webp"))
+        }
+        _ => {
+            let decoded = image::load_from_memory(&bytes)
+                .map_err(|_| "Unsupported image format".to_string())?;
+            let mut png = std::io::Cursor::new(Vec::new());
+            decoded
+                .write_to(&mut png, image::ImageFormat::Png)
+                .map_err(|_| "Could not encode image".to_string())?;
+            Ok((png.into_inner(), gpui::ImageFormat::Png, "public.png"))
+        }
+    }
+}
+
 /// Files and folders on the clipboard, as Finder copies them. Finder puts
 /// their names there as text too, and their icons as an image, so these come
 /// before either.
@@ -128,6 +182,29 @@ mod mac {
             None
         }
     }
+
+    pub fn write_image(bytes: &[u8], uti: &str) -> bool {
+        // SAFETY: AppKit's general pasteboard, written on the main thread.
+        unsafe {
+            let board: id = NSPasteboard::generalPasteboard(nil);
+            if board == nil {
+                return false;
+            }
+            let _: i64 = msg_send![board, clearContents];
+            let data: id = msg_send![
+                class!(NSData),
+                dataWithBytes: bytes.as_ptr() as *const std::ffi::c_void
+                length: bytes.len()
+            ];
+            if data == nil {
+                return false;
+            }
+            let kind = NSString::alloc(nil).init_str(uti);
+            let ok: objc::runtime::BOOL = msg_send![board, setData: data forType: kind];
+            let _: () = msg_send![kind, release];
+            ok != objc::runtime::NO
+        }
+    }
 }
 
 #[cfg(test)]
@@ -150,5 +227,25 @@ mod tests {
         let (png, ext) = usable(tiff.into_inner(), "image/tiff").unwrap();
         assert_eq!(ext, "png");
         assert!(png.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn prepare_copy_bytes_keeps_png_and_converts_bmp_to_png() {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 128, 255, 255]));
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+        let (out, fmt, uti) =
+            prepare_copy_bytes(png_buf.into_inner(), std::path::Path::new("shot.png")).unwrap();
+        assert!(out.starts_with(b"\x89PNG"));
+        assert_eq!(fmt, gpui::ImageFormat::Png);
+        assert_eq!(uti, "public.png");
+
+        let mut bmp_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bmp_buf, image::ImageFormat::Bmp).unwrap();
+        let (out, fmt, uti) =
+            prepare_copy_bytes(bmp_buf.into_inner(), std::path::Path::new("shot.bmp")).unwrap();
+        assert!(out.starts_with(b"\x89PNG"));
+        assert_eq!(fmt, gpui::ImageFormat::Png);
+        assert_eq!(uti, "public.png");
     }
 }

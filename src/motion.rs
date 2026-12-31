@@ -5,7 +5,8 @@
 //! visual position and hitboxes travel together.
 use gpui::{
     AnyElement, App, Bounds, Corner, Element, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, ParentElement, Pixels, Point, Styled, Window, div, point, px,
+    IntoElement, LayoutId, ParentElement, Pixels, Point, SharedString, Styled, Window, div, point,
+    px,
 };
 use std::time::{Duration, Instant};
 
@@ -77,6 +78,13 @@ pub fn ease_out(t: f32) -> f32 {
 /// Natural, unhurried deceleration `(0.22, 1, 0.36, 1)` for sidebars and view switches.
 pub fn ease_out_natural(t: f32) -> f32 {
     cubic_bezier(0.22, 1.0, 0.36, 1.0, t)
+}
+
+/// Calm, cushioned ease-out `(0.22, 0.65, 0.3, 1)` from `generative-loaders`:
+/// keeps the first frames of a reveal gentle so incoming text and rows never
+/// pop abruptly before settling smoothly.
+pub fn ease_cushion(t: f32) -> f32 {
+    cubic_bezier(0.22, 0.65, 0.3, 1.0, t)
 }
 
 /// Strong ease-out `(0.23, 1, 0.32, 1)` for popovers, menus, and tooltips.
@@ -909,6 +917,750 @@ where
     }
 }
 
+/// Spring-eased delayed entrance for staggered lists, activity steps, summary
+/// rows, and newly launched user prompts.
+///
+/// Leaves layout untouched and translates only the prepaint pass so hitboxes
+/// and scrolling stay stable. Requests zero frames once settled or under
+/// reduced motion.
+pub fn stagger_in<E>(
+    id: impl Into<ElementId>,
+    delay: Duration,
+    duration: Duration,
+    offset: Point<Pixels>,
+    child: E,
+) -> StaggerIn<E>
+where
+    E: IntoElement + 'static,
+{
+    StaggerIn {
+        id: id.into(),
+        delay,
+        burst_group: None,
+        duration,
+        offset,
+        started_at: None,
+        child: Some(child),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StaggerState {
+    started: Instant,
+    delay: Duration,
+}
+
+/// Sample `(position_progress, opacity, animating)` for a delayed cascade entrance
+/// using `generative-loaders`'s `cushion` curve (`0.22, 0.65, 0.3, 1`).
+pub fn stagger_sample(
+    elapsed: Duration,
+    delay: Duration,
+    duration: Duration,
+    reduce: bool,
+) -> (f32, f32, bool) {
+    if reduce || duration.is_zero() {
+        return (1.0, 1.0, false);
+    }
+    if elapsed < delay {
+        return (0.0, 0.0, true);
+    }
+    let active_elapsed = elapsed.saturating_sub(delay);
+    if active_elapsed >= duration {
+        return (1.0, 1.0, false);
+    }
+    let t = (active_elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+    let eased = ease_cushion(t);
+    (eased, eased, true)
+}
+
+/// Per-character cascade delay matching `generative-loaders`:
+/// `min(35ms, max(0, index - start) * 5ms)`.
+pub fn cascade_char_delay(index: usize, start: usize) -> Duration {
+    let delta = index.saturating_sub(start) as u64;
+    Duration::from_millis(delta.saturating_mul(5).min(35))
+}
+
+/// Character-by-character cascade text reveal ported from `generative-loaders`
+/// (`CascadeText`): previously seen prefix stays stable while newly appended
+/// characters glide upward (`+4px -> 0`) and fade in (`0 -> 1`) over `280ms`
+/// with `ease_cushion` and `5ms` per-char stagger (capped at `35ms`).
+pub fn cascade_text(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    color: gpui::Hsla,
+) -> CascadeText {
+    CascadeText {
+        id: id.into(),
+        text: text.into(),
+        color,
+        duration: Duration::from_millis(280),
+        offset_y: px(4.),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CascadeTextState {
+    value: String,
+    start: usize,
+    started: Instant,
+}
+
+pub struct CascadeText {
+    id: ElementId,
+    text: SharedString,
+    color: gpui::Hsla,
+    duration: Duration,
+    offset_y: Pixels,
+}
+
+impl IntoElement for CascadeText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for CascadeText {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let global_id = global_id.expect("cascade_text elements always have an id");
+        let now = Instant::now();
+        let reduce = reduced();
+        let text = self.text.as_ref();
+        let duration = self.duration;
+        let offset_y = self.offset_y;
+        let color = self.color;
+
+        window.with_element_state(global_id, |state: Option<CascadeTextState>, window| {
+            let state = match state {
+                Some(prev) if prev.value == text => prev,
+                Some(prev) => {
+                    let start = if text.starts_with(&prev.value) {
+                        prev.value.chars().count()
+                    } else {
+                        0
+                    };
+                    CascadeTextState {
+                        value: text.to_string(),
+                        start,
+                        started: now,
+                    }
+                }
+                None => CascadeTextState {
+                    value: text.to_string(),
+                    start: 0,
+                    started: now,
+                },
+            };
+
+            let elapsed = now.saturating_duration_since(state.started);
+            let total_chars = text.chars().count();
+            let max_delay = if total_chars > state.start {
+                cascade_char_delay(total_chars - 1, state.start)
+            } else {
+                Duration::ZERO
+            };
+            let animating = !reduce && elapsed < max_delay + duration && total_chars > state.start;
+
+            let mut elem = if !animating {
+                div()
+                    .text_color(color)
+                    .child(self.text.clone())
+                    .into_any_element()
+            } else {
+                window.request_animation_frame();
+                let mut container = div().flex().flex_row().items_baseline().overflow_hidden();
+                // Keep already-settled prefix as one single text run.
+                let prefix_byte = text
+                    .char_indices()
+                    .nth(state.start)
+                    .map(|(b, _)| b)
+                    .unwrap_or(text.len());
+                if prefix_byte > 0 {
+                    container = container.child(
+                        div()
+                            .text_color(color)
+                            .child(text[..prefix_byte].to_string()),
+                    );
+                }
+                // Animate newly arriving characters in a calm upward cascade.
+                let mut char_idx = state.start;
+                let suffix = &text[prefix_byte..];
+                for ch in suffix.chars() {
+                    let delay = cascade_char_delay(char_idx, state.start);
+                    let (pos, alpha, _) = stagger_sample(elapsed, delay, duration, false);
+                    let dy = offset_y * (1.0 - pos).max(0.0);
+                    let glyph = if ch == ' ' {
+                        "\u{00a0}".to_string()
+                    } else {
+                        ch.to_string()
+                    };
+                    container = container.child(visual_offset(
+                        point(px(0.), dy),
+                        div().text_color(color.opacity(color.a * alpha)).child(glyph),
+                    ));
+                    char_idx += 1;
+                }
+                container.into_any_element()
+            };
+
+            let layout = elem.request_layout(window, cx);
+            ((layout, elem), state)
+        })
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
+}
+
+/// Auto-stagger slot for items that mount in the same live burst (within 90ms
+/// of the previous item in the same group), capped so bursts never lag behind.
+pub fn live_burst_delay(group_id: usize, step_ms: u64, max_slots: usize) -> Duration {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static BURSTS: RefCell<HashMap<usize, (Instant, usize)>> = RefCell::new(HashMap::new());
+    }
+    let now = Instant::now();
+    let slot = BURSTS.with_borrow_mut(|map| {
+        if map.len() > 32 {
+            map.retain(|_, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(5));
+        }
+        let entry = map.entry(group_id).or_insert((now - Duration::from_secs(1), 0));
+        if now.saturating_duration_since(entry.0) < Duration::from_millis(90) {
+            entry.1 = (entry.1 + 1).min(max_slots);
+        } else {
+            entry.1 = 0;
+        }
+        entry.0 = now;
+        entry.1
+    });
+    Duration::from_millis((slot as u64).saturating_mul(step_ms))
+}
+
+pub struct StaggerIn<E> {
+    id: ElementId,
+    delay: Duration,
+    burst_group: Option<(usize, u64, usize)>,
+    duration: Duration,
+    offset: Point<Pixels>,
+    started_at: Option<Instant>,
+    child: Option<E>,
+}
+
+impl<E> StaggerIn<E> {
+    /// Anchor the stagger clock to an explicit user/system action timestamp so
+    /// remounts resume in-flight rather than restarting from invisible.
+    pub fn started_at(mut self, started_at: Instant) -> Self {
+        self.started_at = Some(started_at);
+        self
+    }
+
+    /// Automatically stagger sibling items that mount within the same 90ms
+    /// live burst, computing the delay only once when the item first mounts.
+    pub fn live_burst(mut self, group_id: usize, step_ms: u64, max_slots: usize) -> Self {
+        self.burst_group = Some((group_id, step_ms, max_slots));
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> IntoElement for StaggerIn<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> Element for StaggerIn<E> {
+    type RequestLayoutState = (AnyElement, f32);
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let global_id = global_id.expect("stagger_in elements always have an id");
+        let now = Instant::now();
+        let explicit_start = self.started_at;
+        let base_delay = self.delay;
+        let burst_group = self.burst_group;
+        let duration = self.duration;
+        let reduce = reduced();
+
+        window.with_element_state(global_id, |state: Option<StaggerState>, window| {
+            let state = match (explicit_start, state) {
+                (Some(started), _) => StaggerState {
+                    started,
+                    delay: base_delay,
+                },
+                (None, Some(existing)) => existing,
+                (None, None) => {
+                    let extra = burst_group.map_or(Duration::ZERO, |(gid, step, max)| {
+                        live_burst_delay(gid, step, max)
+                    });
+                    StaggerState {
+                        started: now,
+                        delay: base_delay + extra,
+                    }
+                }
+            };
+            let elapsed = now.saturating_duration_since(state.started);
+            let (pos, alpha, animating) = stagger_sample(elapsed, state.delay, duration, reduce);
+            if animating {
+                window.request_animation_frame();
+            }
+
+            let mut child = div()
+                .opacity(alpha)
+                .child(self.child.take().expect("stagger_in is laid out once"))
+                .into_any_element();
+            let layout = child.request_layout(window, cx);
+            ((layout, (child, pos)), state)
+        })
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let remaining = (1.0 - state.1).max(0.0);
+        let offset = point(self.offset.x * remaining, self.offset.y * remaining);
+        window.with_element_offset(offset, |window| state.0.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        state.0.paint(window, cx);
+    }
+}
+
+/// One-shot fade-and-drift exit overlay (e.g. dissolving the empty-thread mark
+/// upward when the first prompt launches into the chat center).
+pub fn dissolve_out<E>(
+    id: impl Into<ElementId>,
+    started_at: Instant,
+    duration: Duration,
+    offset: Point<Pixels>,
+    child: E,
+) -> DissolveOut<E>
+where
+    E: IntoElement + 'static,
+{
+    DissolveOut {
+        id: id.into(),
+        started_at,
+        duration,
+        offset,
+        child: Some(child),
+    }
+}
+
+pub struct DissolveOut<E> {
+    id: ElementId,
+    started_at: Instant,
+    duration: Duration,
+    offset: Point<Pixels>,
+    child: Option<E>,
+}
+
+impl<E: IntoElement + 'static> IntoElement for DissolveOut<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> Element for DissolveOut<E> {
+    type RequestLayoutState = (AnyElement, f32);
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let now = Instant::now();
+        let reduce = reduced();
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let (progress, active) = if reduce || self.duration.is_zero() || elapsed >= self.duration {
+            (1.0, false)
+        } else {
+            let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+            (ease_out_natural(t), true)
+        };
+        if active {
+            window.request_animation_frame();
+        }
+        let alpha = (1.0 - progress).clamp(0.0, 1.0);
+        let mut child = div()
+            .size_full()
+            .opacity(alpha)
+            .child(self.child.take().expect("dissolve_out is laid out once"))
+            .into_any_element();
+        let layout = child.request_layout(window, cx);
+        (layout, (child, progress))
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let offset = point(self.offset.x * state.1, self.offset.y * state.1);
+        window.with_element_offset(offset, |window| state.0.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        state.0.paint(window, cx);
+    }
+}
+
+/// Subtle tactile recoil impulse (dip down then spring back to rest) for the
+/// docked composer when a message launches into the chat center.
+pub fn launch_recoil<E>(
+    triggered_at: Option<Instant>,
+    amplitude: Pixels,
+    duration: Duration,
+    child: E,
+) -> LaunchRecoil<E>
+where
+    E: IntoElement + 'static,
+{
+    LaunchRecoil {
+        triggered_at,
+        amplitude,
+        duration,
+        child: Some(child),
+    }
+}
+
+/// Sample vertical recoil offset in `[0, amplitude]`: dips down quickly then
+/// springs smoothly back to `0`.
+pub fn recoil_offset(elapsed: Duration, duration: Duration, amplitude: Pixels, reduce: bool) -> (Pixels, bool) {
+    if reduce || duration.is_zero() || elapsed >= duration {
+        return (px(0.), false);
+    }
+    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+    // Damped single-lobe sine impulse: peaks around t ≈ 0.24, smoothly returns to 0.
+    let envelope = (std::f32::consts::PI * t).sin() * (-2.6 * t).exp() * 1.95;
+    (amplitude * envelope.clamp(0.0, 1.0), true)
+}
+
+/// Sample `(progress, flight_opacity, animating)` for an unclipped prompt
+/// flying from the composer up into the chat transcript.
+///
+/// When `landed_at` is `None` (e.g. cold agent connect), the bubble flies to
+/// the target position and holds softly until `Block::User` mounts, then
+/// cross-fades cleanly over 70ms.
+pub fn prompt_flight_sample(
+    elapsed: Duration,
+    duration: Duration,
+    landed_elapsed: Option<Duration>,
+    reduce: bool,
+) -> (f32, f32, bool) {
+    if reduce || duration.is_zero() {
+        return (1.0, 0.0, false);
+    }
+    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+    let pos = ease_out_natural(t);
+    let in_flight = elapsed < duration;
+
+    // Cross-fade out once the bubble has landed AND the real Block::User exists.
+    const HANDOFF_MS: f32 = 70.0;
+    if !in_flight {
+        if let Some(landed) = landed_elapsed {
+            let fade_t = (landed.as_secs_f32() * 1000.0 / HANDOFF_MS).clamp(0.0, 1.0);
+            let alpha = (1.0 - fade_t).clamp(0.0, 1.0);
+            return (1.0, alpha, fade_t < 1.0);
+        }
+        // Hold softly at destination for up to 1.8s while waiting for cold connect.
+        if elapsed < Duration::from_millis(1800) {
+            return (1.0, 1.0, true);
+        }
+        return (1.0, 0.0, false);
+    }
+
+    // Smooth quick fade-in from 0.85 -> 1.0 as it lifts out of the composer.
+    let alpha = (0.85 + 0.15 * (t * 4.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    (pos, alpha, true)
+}
+
+/// Unclipped overlay that flies a newly submitted prompt bubble from `from_y`
+/// (composer top) to `to_y` (transcript landing slot) in `chat-root` coordinates.
+pub fn prompt_flight<E>(
+    started_at: Instant,
+    duration: Duration,
+    landed_at: Option<Instant>,
+    from_y: Pixels,
+    to_y: Pixels,
+    child: E,
+) -> PromptFlightElement<E>
+where
+    E: IntoElement + 'static,
+{
+    PromptFlightElement {
+        started_at,
+        duration,
+        landed_at,
+        from_y,
+        to_y,
+        child: Some(child),
+    }
+}
+
+pub struct PromptFlightElement<E> {
+    started_at: Instant,
+    duration: Duration,
+    landed_at: Option<Instant>,
+    from_y: Pixels,
+    to_y: Pixels,
+    child: Option<E>,
+}
+
+impl<E: IntoElement + 'static> IntoElement for PromptFlightElement<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> Element for PromptFlightElement<E> {
+    type RequestLayoutState = (AnyElement, Pixels);
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let landed_elapsed = self
+            .landed_at
+            .map(|at| now.saturating_duration_since(at));
+        let (pos, alpha, active) =
+            prompt_flight_sample(elapsed, self.duration, landed_elapsed, reduced());
+        if active {
+            window.request_animation_frame();
+        }
+        let y = self.from_y + (self.to_y - self.from_y) * pos;
+        let mut child = div()
+            .w_full()
+            .opacity(alpha)
+            .child(self.child.take().expect("prompt_flight is laid out once"))
+            .into_any_element();
+        let layout = child.request_layout(window, cx);
+        (layout, (child, y))
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_element_offset(point(px(0.), state.1), |window| {
+            state.0.prepaint(window, cx)
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        state.0.paint(window, cx);
+    }
+}
+
+pub struct LaunchRecoil<E> {
+    triggered_at: Option<Instant>,
+    amplitude: Pixels,
+    duration: Duration,
+    child: Option<E>,
+}
+
+impl<E: IntoElement + 'static> IntoElement for LaunchRecoil<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> Element for LaunchRecoil<E> {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut child = self
+            .child
+            .take()
+            .expect("launch_recoil is laid out once")
+            .into_any_element();
+        let layout = child.request_layout(window, cx);
+        (layout, child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (dy, active) = match self.triggered_at {
+            Some(at) => recoil_offset(
+                Instant::now().saturating_duration_since(at),
+                self.duration,
+                self.amplitude,
+                reduced(),
+            ),
+            None => (px(0.), false),
+        };
+        if active {
+            window.request_animation_frame();
+        }
+        window.with_element_offset(point(px(0.), dy), |window| child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PopInState {
     started: Instant,
@@ -1347,5 +2099,85 @@ mod tests {
         }
         assert!(!active);
         assert_eq!(val, 0.0);
+    }
+
+    #[test]
+    fn stagger_sample_waits_for_delay_then_eases_and_settles() {
+        let delay = Duration::from_millis(40);
+        let dur = Duration::from_millis(240);
+
+        // Before delay: invisible and still animating.
+        let (pos, alpha, active) = stagger_sample(Duration::from_millis(20), delay, dur, false);
+        assert_eq!(pos, 0.0);
+        assert_eq!(alpha, 0.0);
+        assert!(active);
+
+        // Mid-flight: smooth spring progress, alpha slightly ahead of position.
+        let (pos, alpha, active) = stagger_sample(Duration::from_millis(120), delay, dur, false);
+        assert!(active);
+        assert!(pos > 0.2 && pos < 0.99, "mid pos: {pos}");
+        assert!(alpha >= pos && alpha <= 1.0, "alpha leads slightly: {alpha} vs {pos}");
+
+        // Settled: exact 1.0 and stops requesting frames.
+        assert_eq!(
+            stagger_sample(delay + dur, delay, dur, false),
+            (1.0, 1.0, false)
+        );
+
+        // Reduced motion: immediate rest.
+        assert_eq!(
+            stagger_sample(Duration::ZERO, delay, dur, true),
+            (1.0, 1.0, false)
+        );
+    }
+
+    #[test]
+    fn recoil_offset_peaks_then_returns_to_zero() {
+        let dur = Duration::from_millis(220);
+        let amp = px(3.5);
+        assert_eq!(recoil_offset(Duration::ZERO, dur, amp, true), (px(0.), false));
+        let (mid, active) = recoil_offset(Duration::from_millis(55), dur, amp, false);
+        assert!(active && mid > px(1.0) && mid <= amp);
+        assert_eq!(recoil_offset(dur, dur, amp, false), (px(0.), false));
+    }
+
+    #[test]
+    fn prompt_flight_flies_holds_until_landed_and_hands_off() {
+        let dur = Duration::from_millis(380);
+        // Mid-flight: moving smoothly and visible.
+        let (pos, alpha, active) =
+            prompt_flight_sample(Duration::from_millis(140), dur, None, false);
+        assert!(active && pos > 0.3 && pos < 0.99 && alpha >= 0.95);
+
+        // Reached target before Block::User mounted: holds at destination.
+        let (pos, alpha, active) =
+            prompt_flight_sample(Duration::from_millis(450), dur, None, false);
+        assert_eq!((pos, alpha, active), (1.0, 1.0, true));
+
+        // Once landed and handoff completes: fades out and stops.
+        let (pos, alpha, active) = prompt_flight_sample(
+            Duration::from_millis(500),
+            dur,
+            Some(Duration::from_millis(80)),
+            false,
+        );
+        assert_eq!((pos, alpha, active), (1.0, 0.0, false));
+
+        // Reduced motion: immediate handoff.
+        assert_eq!(
+            prompt_flight_sample(Duration::ZERO, dur, None, true),
+            (1.0, 0.0, false)
+        );
+    }
+
+    #[test]
+    fn cushion_curve_starts_calmer_than_steep_ease_out_and_caps_char_stagger() {
+        let early = ease_cushion(0.15);
+        assert!(early > 0.0 && early < ease_out_natural(0.15));
+        assert_eq!(ease_cushion(0.0), 0.0);
+        assert_eq!(ease_cushion(1.0), 1.0);
+        assert_eq!(cascade_char_delay(0, 0), Duration::ZERO);
+        assert_eq!(cascade_char_delay(3, 0), Duration::from_millis(15));
+        assert_eq!(cascade_char_delay(20, 0), Duration::from_millis(35));
     }
 }

@@ -323,6 +323,11 @@ struct Ctx {
     /// rendered word's index. `None` for everything else.
     fade: Option<super::reveal::Fade>,
     word: Cell<usize>,
+    /// Inline streaming caret opacity (`0.0` when idle) and tracking for the
+    /// final rendered text element so only the true tail draws the caret.
+    caret_opacity: f32,
+    caret_blocks: Cell<usize>,
+    caret_last: Rc<Cell<usize>>,
     /// End offset of the source text when it ends inside an unclosed code fence.
     open_fence_end: Option<usize>,
     /// The Markdown file's folder when rendering a file rather than a message.
@@ -691,6 +696,7 @@ impl Inline {
             Some(fade) => fade_runs(&self.text, runs, fade, &cx.word),
             None => runs,
         };
+        let text_len = self.text.len();
         let text = SharedString::from(self.text);
         let styled = StyledText::new(text.clone()).with_runs(runs);
         let layout = styled.layout().clone();
@@ -699,8 +705,20 @@ impl Inline {
             .into_iter()
             .map(|(range, icon, tint)| (range, icon, rgb(tint.color(colors)).into()))
             .collect();
+        let caret = (cx.caret_opacity > 0. && text_len > 0).then(|| {
+            let block_ix = cx.caret_blocks.get();
+            cx.caret_blocks.set(block_ix + 1);
+            cx.caret_last.set(block_ix);
+            StreamingCaret {
+                block_ix,
+                last: cx.caret_last.clone(),
+                text_len,
+                opacity: cx.caret_opacity,
+                color: rgb(colors.text).into(),
+            }
+        });
         let wrap = |child: AnyElement| -> AnyElement {
-            if chips.is_empty() && file_badges.is_empty() {
+            if chips.is_empty() && file_badges.is_empty() && caret.is_none() {
                 return child;
             }
             Chips {
@@ -708,6 +726,7 @@ impl Inline {
                 layout: layout.clone(),
                 chips: chips.clone(),
                 file_badges: file_badges.clone(),
+                caret: caret.clone(),
                 border: rgb(colors.border).into(),
                 ink: rgb(colors.muted).into(),
             }
@@ -819,11 +838,21 @@ fn fade_runs(text: &str, runs: Vec<TextRun>, fade: &super::reveal::Fade, word: &
 }
 
 /// Text with mention chips and inline file-badge icons drawn over it.
+#[derive(Clone)]
+struct StreamingCaret {
+    block_ix: usize,
+    last: Rc<Cell<usize>>,
+    text_len: usize,
+    opacity: f32,
+    color: Hsla,
+}
+
 struct Chips {
     child: AnyElement,
     layout: TextLayout,
     chips: Vec<(Range<usize>, SharedString)>,
     file_badges: Vec<(Range<usize>, SharedString, Hsla)>,
+    caret: Option<StreamingCaret>,
     border: Hsla,
     ink: Hsla,
 }
@@ -900,6 +929,29 @@ impl Element for Chips {
                 *color,
                 cx,
             );
+        }
+        if let Some(caret) = &self.caret
+            && caret.block_ix == caret.last.get()
+            && caret.opacity > 0.
+            && let Some(pos) = self.layout.position_for_index(caret.text_len)
+        {
+            let height = (line * 0.72).clamp(px(11.), px(14.));
+            let y = pos.y + (line - height) / 2. + px(0.5);
+            let bar = Bounds {
+                origin: point(pos.x + px(2.5), y),
+                size: Size {
+                    width: px(2.),
+                    height,
+                },
+            };
+            window.paint_quad(quad(
+                bar,
+                px(1.),
+                caret.color.opacity(caret.opacity),
+                px(0.),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
         }
     }
 }
@@ -1504,7 +1556,7 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
             .w_full()
             .gap(px(8.))
             .pl_3()
-            .border_l_2()
+            .border_l_2() // ui-lint-ignore: gpui-no-side-stripe
             .border_color(rgb(colors.border))
             .text_color(rgb(colors.muted))
             .children(blocks(&b.children, cx))
@@ -1600,7 +1652,7 @@ pub fn render(
     select: Option<(super::select::Shared, usize)>,
     on_link: Option<OnLink>,
 ) -> AnyElement {
-    render_with(id, text, breaks, colors, mono, mono_size, select, on_link, None, None).0
+    render_with(id, text, breaks, colors, mono, mono_size, select, on_link, None, 0., None).0
 }
 
 /// Render a Markdown file as a page: source newlines are spaces, and relative
@@ -1615,11 +1667,12 @@ pub fn render_file(
     mono_size: Pixels,
 ) -> AnyElement {
     let base = Some(Rc::from(dir));
-    render_with(id, text, Breaks::Soft, colors, mono, mono_size, None, None, None, base).0
+    render_with(id, text, Breaks::Soft, colors, mono, mono_size, None, None, None, 0., base).0
 }
 
 /// Render the revealed part of a streaming reply, fading its words in by
-/// `fade`. Also returns how many words were drawn, for the next frame.
+/// `fade` and drawing an inline streaming caret when `caret_opacity > 0`.
+/// Also returns how many words were drawn, for the next frame.
 #[allow(clippy::too_many_arguments)]
 pub fn render_revealing(
     id: SharedString,
@@ -1631,8 +1684,21 @@ pub fn render_revealing(
     select: Option<(super::select::Shared, usize)>,
     on_link: Option<OnLink>,
     fade: super::reveal::Fade,
+    caret_opacity: f32,
 ) -> (AnyElement, usize) {
-    render_with(id, text, breaks, colors, mono, mono_size, select, on_link, Some(fade), None)
+    render_with(
+        id,
+        text,
+        breaks,
+        colors,
+        mono,
+        mono_size,
+        select,
+        on_link,
+        Some(fade),
+        caret_opacity,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1646,6 +1712,7 @@ fn render_with(
     select: Option<(super::select::Shared, usize)>,
     on_link: Option<OnLink>,
     fade: Option<super::reveal::Fade>,
+    caret_opacity: f32,
     base: Option<Rc<std::path::Path>>,
 ) -> (AnyElement, usize) {
     super::syntax::set_dark(colors.dark);
@@ -1662,6 +1729,9 @@ fn render_with(
         on_link,
         fade,
         word: Cell::new(0),
+        caret_opacity,
+        caret_blocks: Cell::new(0),
+        caret_last: Rc::new(Cell::new(0)),
         open_fence_end,
         base,
     };

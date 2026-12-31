@@ -21,7 +21,7 @@ chat/
     store.rs              # SQLite persistence + FTS5 trigram search + telemetry, policy & ACE memory stores
     store/                # Migration runner (migrations.rs)
     workspace.rs          # Top-level GPUI Workspace entity & actions
-    workspace/            # 62 UI, motion, editor, terminal, git, voice, board, monitor, prototype, e2e submodules
+    workspace/            # 64 UI, motion, editor, terminal, git, voice, board, monitor, prototype, side-question, usage, e2e submodules
     git.rs, git/          # Local git status/diff/branch/push + commit history
     git_watch.rs          # Filesystem watcher filtered by .gitignore
     graph.rs              # Gitflow-style commit graph lane layout
@@ -32,7 +32,8 @@ chat/
     companion.rs          # Companion repo broker, headless doc indexer, isolated worker edits
     context_pack.rs       # Cached ~800-token project context pack
     context_gc.rs         # Dead-context analyzer and clean-handoff brief builder
-    shadow_verifier.rs    # Synchronous fast type/compile verifier with distilled repair prompts
+    shadow_verifier.rs    # Synchronous fast type/compile verifier with distilled repair prompts & UI lint hooks
+    ui_lint.rs            # Tiered static UI lint guardrails (web oxlint/outtrue, GPUI workspace, prototype canvases)
     pipeline.rs           # Multi-agent orchestration (Scout-to-Surgeon, parallel review, A/B worktree race)
     mcp_proxy.rs          # Single-meta-tool stdio MCP proxy (`--mcp-proxy`: discover_tools + call_tool)
     spill_firewall.rs     # Disk-backed >8 KiB output spill firewall + `read_spill` handle queries
@@ -45,7 +46,7 @@ chat/
     trace_learning.rs     # SPANS turn analyzer, self-improvements ledger, policy-aware heavy-turn auto-handoff
     build_cache.rs        # Cargo profile cache cleaner (`debug`/`local`/`release`)
     pstack.rs             # P-Stack workflow phases (Plan/Patch/Prove/Repair/Polish)
-    revisit.rs, ztk.rs    # Local Revisit UI MCP & ztk CLI hook integrations
+    revisit.rs, ztk.rs    # Optional `local-revisit` Revisit UI MCP & ztk CLI hook integrations
     worktree_tool.rs      # Stdio MCP server (`--worktree-tool`) over Unix socket
     accessibility.rs, project_icon.rs, sys_limits.rs, settings.rs, theme.rs, motion.rs, stats.rs, missions.rs, editors.rs, icons.rs, menu.rs, notify.rs, pasteboard.rs
   mobile/
@@ -58,23 +59,23 @@ chat/
 | Module/Package | Purpose |
 |---|---|
 | `src/main.rs` | Boots GPUI `Application`, menus, keybindings, or dispatches `--worktree-tool` / `--mcp-proxy` |
-| `src/agent.rs` | Spawns ACP agent subprocesses (`npx`, `agy`) and translates protocol events |
+| `src/agent.rs` | Spawns ACP agent subprocesses (Claude Code, Codex, Antigravity, Grok) and translates protocol events & subagent metadata |
 | `src/model.rs` | Holds `Project` (including pathless `Conversations`), `Thread` (pinned/archived/work mode/checkpoints), `Block`, `TurnRecord` (with grounded outcome attribution), and turn-folding state |
 | `src/store.rs` | SQLite read/writer connections, incremental block saves, cross-project thread moves, FTS5 trigram search, effectiveness queries, and policy/ACE memory persistence |
-| `src/workspace.rs` + `src/workspace/` | GPUI views: chat, composer, sidebar, diffs, terminal, commit graph, board, monitor, dev servers, voice, prototypes, e2e |
+| `src/workspace.rs` + `src/workspace/` | GPUI views: chat, composer, `/btw` side-questions, sidebar, diffs, terminal, commit graph, board, monitor, dev servers, voice, prototypes, Grok quota WebView, e2e |
 | `src/git.rs` + `src/git_watch.rs` + `src/graph.rs` | Git CLI wrappers (NUL-delimited), `.gitignore`-aware FS watch, lane layout |
 | `src/lsp/` | Read-only LSP client (`clangd`, `rust-analyzer`, etc.) for go-to-definition/references |
 | `src/remote.rs` | iroh `chat/remote/1` QUIC endpoint for paired iPhone companion |
 | `src/worktree_tool.rs` | Stdio MCP server for worktree/title/prototype, codebase index (`query_codebase`, `get_machine_ir`, `slice_bytes`, `ast_slice`, `review_context`, `query_index_sql`), `read_spill`, and companion repo tools |
 | `src/codebase_index.rs` + `src/companion.rs` + `src/context_pack.rs` | Native incremental SQLite FTS5/BM25/PageRank indexer, `#IR1` export, slicing/pruning, companion repo broker, and surgical context packing |
 | `src/mcp_proxy.rs` + `src/spill_firewall.rs` | Single-meta-tool external MCP proxy (`discover_tools`/`call_tool`) and disk-backed spill firewall (policy-tuned `CHAT_SPILL_THRESHOLD_BYTES`, default 8 KiB) |
-| `src/context_gc.rs` + `src/shadow_verifier.rs` + `src/pipeline.rs` | Dead-context GC, synchronous fast post-edit verifier, Scout-to-Surgeon / parallel review / worktree A/B race orchestration |
+| `src/context_gc.rs` + `src/shadow_verifier.rs` + `src/ui_lint.rs` + `src/pipeline.rs` | Dead-context GC, synchronous fast post-edit verifier + static UI lint guardrails, Scout-to-Surgeon / parallel review / worktree A/B race orchestration |
 | `src/voice.rs` + `src/voice/` + `helpers/voice/` | Local voice dictation via `chat-voice` (Apple `SpeechAnalyzer` / `--pcm`) and Handy Metal STT worker |
 | `src/dev_server.rs` + `src/board.rs` + `src/monitor.rs` | Dev-server process runner, per-project Kanban board, macOS system/process monitor |
 | `src/self_tuning.rs` + `src/ace_memory.rs` + `src/trace_learning.rs` | Closed-loop per-project adaptive policy control plane, bitemporal ACE project memory (Tier-1 frozen snapshots & Tier-3 scoped rules), and SPANS trace-learning ledger |
 | `src/build_cache.rs` + `src/project_icon.rs` + `src/accessibility.rs` + `src/sys_limits.rs` | Cargo build-cache cleaner, project icon discovery, macOS Accessibility check, `RLIMIT_NOFILE` lift |
-| `src/pstack.rs` + `src/revisit.rs` + `src/ztk.rs` | P-Stack state machine, Revisit UI MCP wiring, and `ztk` hook/telemetry integration |
-| `vendor/gpui/` | Vendored GPUI `0.2.2` with Metal `MPSImageGaussianBlur` frosted-glass backdrop blur |
+| `src/pstack.rs` + `src/revisit.rs` + `src/ztk.rs` | P-Stack state machine, optional `local-revisit` Revisit UI MCP wiring, and `ztk` hook/telemetry integration |
+| `vendor/gpui/` | Vendored GPUI `0.2.2` with Metal `MPSImageGaussianBlur` frosted-glass backdrop blur and macOS dragged-image pasteboard extraction |
 | `mobile/bridge/` + `mobile/Chat/` | iOS iroh C-ABI staticlib (`chat-bridge`) and SwiftUI companion UI |
 
 ## Execution Entry Map
@@ -114,7 +115,7 @@ chat/
 | Name | Purpose |
 |---|---|
 | `gpui` (`=0.2.2`, patched at `vendor/gpui`), `gpui-component` (`=0.5.0`) | Native GPU-accelerated UI framework with frosted-glass Metal blur, tree-sitter syntax, webview (`lb-wry 0.53.3`) |
-| `agent-client-protocol` (`5.5`) | ACP subprocess protocol for Claude Code, Codex, and Antigravity |
+| `agent-client-protocol` (`5.5`) | ACP subprocess protocol for Claude Code, Codex, Antigravity, and Grok |
 | `rusqlite` (`0.40.2`, bundled) | SQLite storage with WAL and FTS5 (app DB + `.codebase-indexer/index.db`) |
 | `iroh` (`1.5`), `tokio` (`1.54.1`) | P2P encrypted QUIC transport for Mac–iPhone companion |
 | `alacritty_terminal` (`0.25`) | Embedded terminal emulation |

@@ -2089,9 +2089,14 @@ impl Workspace {
                         .then(|| t.last_active().or(t.created_at))
                         .flatten()
                         .map(|at| short_age(at, now_ms));
-                    (age.is_some() || can_pin).then_some(age)
+                    let has_hover_actions = can_pin || !deletable;
+                    (age.is_some() || has_hover_actions).then_some(age)
                 },
                 |s, age| {
+                    let show_hover_delete = !deletable;
+                    let has_hover_actions = can_pin || show_hover_delete;
+                    let thread_id = t.id;
+                    let hover_bg = if active { active_row_bg } else { colors.hover };
                     let mut slot = div()
                         .relative()
                         .flex_shrink_0()
@@ -2104,60 +2109,89 @@ impl Workspace {
                             .font_family(mono())
                             .text_size(px(crate::theme::scaled_mono(10.5)))
                             .text_color(Hsla::from(rgb(colors.quiet)).opacity(0.75))
+                            .when(delete_armed, |s| s.opacity(0.))
                             .child(age_text);
-                        if can_pin {
+                        if has_hover_actions {
                             age_el = age_el.group_hover("thread-row", |s| s.opacity(0.));
                         }
                         slot = slot.child(age_el);
-                    } else if can_pin {
-                        slot = slot.w(px(20.));
+                    } else if has_hover_actions {
+                        slot = slot.w(px(if can_pin && show_hover_delete { 42. } else { 20. }));
                     }
-                    if can_pin {
-                        slot = slot.child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .top_0()
-                                .bottom_0()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    compact_icon_button(
-                                        colors,
-                                        ("pin-thread-btn", (proj_idx * 100_000) + ti),
-                                        Glyph::Pin,
-                                        if pinned {
-                                            "Unpin thread"
-                                        } else if pin_limit_reached {
-                                            "Pin limit (5/5) · click to replace one"
+                    if has_hover_actions {
+                        let mut actions = div()
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .bottom_0()
+                            .pl(px(4.))
+                            .rounded(px(colors.corner(6.)))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .when(delete_armed, |s| s.bg(rgb(hover_bg)))
+                            .group_hover("thread-row", move |s| s.bg(rgb(hover_bg)));
+                        if can_pin {
+                            actions = actions.child(
+                                compact_icon_button(
+                                    colors,
+                                    ("pin-thread-btn", (proj_idx * 100_000) + ti),
+                                    Glyph::Pin,
+                                    if pinned {
+                                        "Unpin thread"
+                                    } else if pin_limit_reached {
+                                        "Pin limit (5/5) · click to replace one"
+                                    } else {
+                                        "Pin thread"
+                                    },
+                                )
+                                .debug_selector(move || format!("pin-thread-{proj_idx}-{ti}"))
+                                .opacity(0.)
+                                .group_hover("thread-row", |s| {
+                                    s.opacity(if pin_limit_reached { 0.75 } else { 1. })
+                                })
+                                .when(pinned, |s| s.text_color(rgb(colors.blue)))
+                                .on_click(cx.listener(
+                                    move |s, e: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if !pinned && pin_limit_reached {
+                                            s.open_pin_replace_menu(
+                                                proj_idx,
+                                                ti,
+                                                e.position(),
+                                                window,
+                                                cx,
+                                            );
                                         } else {
-                                            "Pin thread"
-                                        },
-                                    )
-                                    .debug_selector(move || format!("pin-thread-{proj_idx}-{ti}"))
-                                    .opacity(0.)
-                                    .group_hover("thread-row", |s| {
-                                        s.opacity(if pin_limit_reached { 0.75 } else { 1. })
-                                    })
-                                    .when(pinned, |s| s.text_color(rgb(colors.blue)))
-                                    .on_click(cx.listener(
-                                        move |s, e: &ClickEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            if !pinned && pin_limit_reached {
-                                                s.open_pin_replace_menu(
-                                                    proj_idx,
-                                                    ti,
-                                                    e.position(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            } else {
-                                                s.toggle_pin_thread(proj_idx, ti, cx);
-                                            }
-                                        },
-                                    )),
-                                ),
-                        );
+                                            s.toggle_pin_thread(proj_idx, ti, cx);
+                                        }
+                                    },
+                                )),
+                            );
+                        }
+                        if show_hover_delete {
+                            actions = actions.child(
+                                compact_icon_button(
+                                    colors,
+                                    ("delete-thread-btn", thread_id),
+                                    if delete_armed { IconName::Check } else { IconName::Delete },
+                                    if delete_armed {
+                                        "Click again to delete thread"
+                                    } else {
+                                        "Delete thread"
+                                    },
+                                )
+                                .debug_selector(move || format!("delete-thread-{thread_id}"))
+                                .opacity(if delete_armed { 1. } else { 0. })
+                                .group_hover("thread-row", |s| s.opacity(1.))
+                                .when(delete_armed, |s| s.text_color(rgb(colors.red)))
+                                .on_click(cx.listener(move |s, _, window, cx| {
+                                    cx.stop_propagation();
+                                    s.arm_or_delete_thread(proj_idx, thread_id, window, cx);
+                                })),
+                            );
+                        }
+                        slot = slot.child(actions);
                     }
                     s.child(slot)
                 },
@@ -3985,7 +4019,10 @@ impl Workspace {
                                     .child(badge),
                             )
                         })
-                        .when_some((age.is_some() || can_pin).then_some(age), |s, age| {
+                        .when_some(Some(age), |s, age| {
+                            let thread_id = t.id;
+                            let delete_armed = self.thread_delete_armed == Some(thread_id);
+                            let hover_bg = if active { active_row_bg } else { colors.hover };
                             let mut slot = div()
                                 .relative()
                                 .flex_shrink_0()
@@ -3994,64 +4031,88 @@ impl Workspace {
                                 .items_center()
                                 .justify_end();
                             if let Some(age_text) = age {
-                                let mut age_el = div()
-                                    .font_family(mono())
-                                    .text_size(px(crate::theme::scaled_mono(10.5)))
-                                    .text_color(Hsla::from(rgb(colors.quiet)).opacity(0.75))
-                                    .child(age_text);
-                                if can_pin {
-                                    age_el = age_el.group_hover("thread-row", |s| s.opacity(0.));
-                                }
-                                slot = slot.child(age_el);
-                            } else if can_pin {
-                                slot = slot.w(px(20.));
-                            }
-                            if can_pin {
                                 slot = slot.child(
                                     div()
-                                        .absolute()
-                                        .right_0()
-                                        .top_0()
-                                        .bottom_0()
-                                        .flex()
-                                        .items_center()
-                                        .child(
-                                            compact_icon_button(
-                                                colors,
-                                                ("recent-pin-thread-btn", (proj_idx * 100_000) + ti),
-                                                Glyph::Pin,
-                                                if pinned {
-                                                    "Unpin thread"
-                                                } else if pin_limit_reached {
-                                                    "Pin limit (5/5) · click to replace one"
-                                                } else {
-                                                    "Pin thread"
-                                                },
-                                            )
-                                            .opacity(0.)
-                                            .group_hover("thread-row", |s| {
-                                                s.opacity(if pin_limit_reached { 0.75 } else { 1. })
-                                            })
-                                            .when(pinned, |s| s.text_color(rgb(colors.blue)))
-                                            .on_click(cx.listener(
-                                                move |s, e: &ClickEvent, window, cx| {
-                                                    cx.stop_propagation();
-                                                    if !pinned && pin_limit_reached {
-                                                        s.open_pin_replace_menu(
-                                                            proj_idx,
-                                                            ti,
-                                                            e.position(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    } else {
-                                                        s.toggle_pin_thread(proj_idx, ti, cx);
-                                                    }
-                                                },
-                                            )),
-                                        ),
+                                        .font_family(mono())
+                                        .text_size(px(crate::theme::scaled_mono(10.5)))
+                                        .text_color(Hsla::from(rgb(colors.quiet)).opacity(0.75))
+                                        .when(delete_armed, |s| s.opacity(0.))
+                                        .group_hover("thread-row", |s| s.opacity(0.))
+                                        .child(age_text),
+                                );
+                            } else {
+                                slot = slot.w(px(if can_pin { 42. } else { 20. }));
+                            }
+                            let mut actions = div()
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .bottom_0()
+                                .pl(px(4.))
+                                .rounded(px(colors.corner(6.)))
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .when(delete_armed, |s| s.bg(rgb(hover_bg)))
+                                .group_hover("thread-row", move |s| s.bg(rgb(hover_bg)));
+                            if can_pin {
+                                actions = actions.child(
+                                    compact_icon_button(
+                                        colors,
+                                        ("recent-pin-thread-btn", (proj_idx * 100_000) + ti),
+                                        Glyph::Pin,
+                                        if pinned {
+                                            "Unpin thread"
+                                        } else if pin_limit_reached {
+                                            "Pin limit (5/5) · click to replace one"
+                                        } else {
+                                            "Pin thread"
+                                        },
+                                    )
+                                    .opacity(0.)
+                                    .group_hover("thread-row", |s| {
+                                        s.opacity(if pin_limit_reached { 0.75 } else { 1. })
+                                    })
+                                    .when(pinned, |s| s.text_color(rgb(colors.blue)))
+                                    .on_click(cx.listener(
+                                        move |s, e: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            if !pinned && pin_limit_reached {
+                                                s.open_pin_replace_menu(
+                                                    proj_idx,
+                                                    ti,
+                                                    e.position(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                s.toggle_pin_thread(proj_idx, ti, cx);
+                                            }
+                                        },
+                                    )),
                                 );
                             }
+                            actions = actions.child(
+                                compact_icon_button(
+                                    colors,
+                                    ("recent-delete-thread-btn", thread_id),
+                                    if delete_armed { IconName::Check } else { IconName::Delete },
+                                    if delete_armed {
+                                        "Click again to delete thread"
+                                    } else {
+                                        "Delete thread"
+                                    },
+                                )
+                                .debug_selector(move || format!("recent-delete-thread-{thread_id}"))
+                                .opacity(if delete_armed { 1. } else { 0. })
+                                .group_hover("thread-row", |s| s.opacity(1.))
+                                .when(delete_armed, |s| s.text_color(rgb(colors.red)))
+                                .on_click(cx.listener(move |s, _, window, cx| {
+                                    cx.stop_propagation();
+                                    s.arm_or_delete_thread(proj_idx, thread_id, window, cx);
+                                })),
+                            );
+                            slot = slot.child(actions);
                             s.child(slot)
                         })
                         .map(|s| {

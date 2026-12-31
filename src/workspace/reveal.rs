@@ -14,7 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const WORD_FADE: Duration = Duration::from_millis(320);
+pub(super) const WORD_FADE: Duration = Duration::from_millis(260);
+/// Entrance fade for the inline streaming caret (`fade-in 150ms ease-out`).
+const CARET_FADE: Duration = Duration::from_millis(150);
 /// How often newly paced text is committed to the screen.
 const COMMIT: Duration = Duration::from_millis(30);
 /// Characters per second the reveal never falls below.
@@ -51,7 +53,7 @@ impl WordFades {
         for group in &mut self.groups {
             let t = now.saturating_duration_since(group.born).as_secs_f32()
                 / group.duration.as_secs_f32();
-            group.opacity = crate::motion::cubic_bezier(0., 0., 0.58, 1., t);
+            group.opacity = crate::motion::ease_out_snappy(t);
         }
     }
 
@@ -130,6 +132,7 @@ pub(super) struct PacedText {
     target: String,
     shown: usize,
     position: f64,
+    started: Instant,
     last: Instant,
     burst: Instant,
     gap_ms: f64,
@@ -148,6 +151,7 @@ impl PacedText {
             target: text.into(),
             shown,
             position: shown as f64,
+            started: now,
             last: now,
             burst: now,
             gap_ms: 160.,
@@ -228,6 +232,15 @@ impl PacedText {
         self.skip_fade = false;
     }
 
+    pub(super) fn caret_opacity(&self, now: Instant, streaming: bool) -> f32 {
+        if (!streaming && !self.behind()) || self.shown == 0 {
+            return 0.;
+        }
+        let t = now.saturating_duration_since(self.started).as_secs_f32()
+            / CARET_FADE.as_secs_f32();
+        crate::motion::ease_out_snappy(t)
+    }
+
     pub(super) fn active(&self, now: Instant) -> bool {
         self.behind() || self.fades.active(now)
     }
@@ -266,10 +279,12 @@ pub(super) fn force_for_test(on: bool) {
     LIVE.with_borrow_mut(Vec::clear);
 }
 
-/// One frame of a revealing block: the text to draw and how to fade it.
+/// One frame of a revealing block: the text to draw, how to fade it, and the
+/// inline streaming caret opacity (`0.0` once settled).
 pub(super) struct Frame {
     pub text: String,
     pub fade: Fade,
+    pub caret_opacity: f32,
 }
 
 /// Pace `text` for the block rendered under `key`. `None` means draw the text
@@ -310,6 +325,7 @@ pub(super) fn frame(key: &SharedString, text: &str, streaming: bool, now: Instan
         Some(Frame {
             text: paced.text().to_string(),
             fade: paced.fades.snapshot(),
+            caret_opacity: paced.caret_opacity(now, streaming),
         })
     })
 }

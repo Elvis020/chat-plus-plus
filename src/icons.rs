@@ -61,6 +61,7 @@ pub enum Glyph {
     Claude,
     OpenAi,
     Gemini,
+    Grok,
     /// Remote devices, on the rail.
     Smartphone,
     /// System appearance mode.
@@ -73,7 +74,7 @@ const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 52] = [
+    pub const ALL: [Glyph; 53] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
@@ -123,6 +124,7 @@ impl Glyph {
         Self::Claude,
         Self::OpenAi,
         Self::Gemini,
+        Self::Grok,
         Self::Smartphone,
         Self::Monitor,
         Self::Mic,
@@ -178,6 +180,7 @@ impl Glyph {
             Self::Claude => "claude.svg",
             Self::OpenAi => "openai.svg",
             Self::Gemini => "gemini.svg",
+            Self::Grok => "grok.svg",
             Self::Smartphone => "smartphone.svg",
             Self::Monitor => "monitor.svg",
             Self::Mic => "mic.svg",
@@ -298,6 +301,7 @@ fn file(name: &str) -> Option<&'static [u8]> {
         "claude.svg" => include_bytes!("../assets/icons/ai_claude.svg"),
         "openai.svg" => include_bytes!("../assets/icons/ai_open_ai.svg"),
         "gemini.svg" => include_bytes!("../assets/icons/ai_gemini.svg"),
+        "grok.svg" => include_bytes!("../assets/icons/ai_grok.svg"),
         _ => return None,
     })
 }

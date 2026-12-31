@@ -32,6 +32,7 @@ mod notifications;
 mod panes;
 mod particle_text;
 mod points;
+mod grok_usage;
 mod prototype;
 mod quick_composer;
 mod remote;
@@ -222,6 +223,8 @@ pub enum TabKind {
     /// A project dev server's log, by its root folder and optional script name.
     DevServerLog(crate::dev_server::DevServerId),
     Prototype(PathBuf),
+    /// Authenticated `grok.com/dashboard/usage` WebView tab for syncing Grok weekly quota.
+    GrokUsage,
 }
 
 pub struct Tab {
@@ -356,6 +359,16 @@ const TERMINAL_BUTTON: &str = "open-terminal";
 const ENTRANCE_WINDOW: Duration = Duration::from_millis(180);
 /// Files larger than this aren't opened in a tab.
 const MAX_FILE: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub(super) struct PromptFlight {
+    pub thread_id: usize,
+    pub text: SharedString,
+    pub started_at: Instant,
+    pub was_empty: bool,
+    pub block_index: Option<usize>,
+    pub landed_at: Option<Instant>,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct MotionAction {
@@ -574,6 +587,20 @@ pub struct Workspace {
     send_morph: RefCell<send_morph::Morph>,
     /// Composer surface glide from empty-thread slot to bottom dock.
     composer_motion: composer_motion::ComposerMotion,
+    /// Last prompt submit timestamp for subtle composer launch recoil.
+    composer_launch_at: Option<Instant>,
+    /// Empty-thread mark dissolve `(thread_id, started_at)` armed on first prompt
+    /// submit and started on the exact frame the transcript becomes non-empty.
+    empty_dissolve: RefCell<Option<(usize, Option<Instant>)>>,
+    /// Newly submitted user message `(thread_id, block_idx, submitted_at)` for upward launch glide.
+    launched_user_block: Option<(usize, usize, Instant)>,
+    /// Unclipped shared-element prompt flight from composer card into chat transcript.
+    prompt_flight: RefCell<Option<PromptFlight>>,
+    /// `(thread_id, block_idx)` that already completed a `PromptFlight` so it
+    /// never replays the fallback `stagger_in` entrance after handoff.
+    last_flown_block: Cell<Option<(usize, usize)>>,
+    /// Pointer-triggered fold/unfold motion for Task Plan cards.
+    plan_motion: HashMap<(usize, usize), MotionAction>,
     command_index: usize,
     command_scroll: ScrollHandle,
     thread_scroll: ScrollHandle,
@@ -674,6 +701,8 @@ pub struct Workspace {
     tool_detail_motion: HashMap<(usize, usize), MotionAction>,
     /// Finished turns whose folded activity is shown, by thread and the turn's closing block.
     open_summaries: HashSet<(usize, usize)>,
+    /// Finished plan checklists expanded from their folded summary bar, by (thread, start).
+    open_plans: HashSet<(usize, usize)>,
     /// Work boards whose columns show every card instead of the first few.
     open_boards: HashSet<(usize, usize)>,
     /// Settled Ask cards expanded to show the full question & answer, by (thread, ask.id).
@@ -783,6 +812,7 @@ pub struct Workspace {
     usage_motion: Option<MotionAction>,
     /// Antigravity account snapshots refreshed on boot, turn end, focus, poll, or manual refresh.
     antigravity_usage: Vec<usage::AntigravityUsage>,
+    grok_usage: grok_usage::GrokUsageState,
     /// Periodic background task keeping the closed footer's Gemini quota current.
     antigravity_usage_poll: Option<Task<()>>,
     /// The dashboard, while it shows in place of the threads and tabs.
@@ -1183,6 +1213,12 @@ impl Workspace {
             composer_images: Vec::new(),
             send_morph: Default::default(),
             composer_motion: Default::default(),
+            composer_launch_at: None,
+            empty_dissolve: RefCell::new(None),
+            launched_user_block: None,
+            prompt_flight: RefCell::new(None),
+            last_flown_block: Cell::new(None),
+            plan_motion: HashMap::new(),
             command_index: 0,
             tabs_scroll: ScrollHandle::new(),
             tab_in_view: std::cell::Cell::new(None),
@@ -1269,6 +1305,7 @@ impl Workspace {
             side_question_gen: 0,
             tool_detail_motion: HashMap::new(),
             open_summaries: HashSet::new(),
+            open_plans: HashSet::new(),
             open_boards: HashSet::new(),
             open_asks: HashSet::new(),
             approval_hold: None,
@@ -1314,6 +1351,7 @@ impl Workspace {
             usage_hover_card: false,
             usage_motion: None,
             antigravity_usage: Vec::new(),
+            grok_usage: grok_usage::GrokUsageState::default(),
             antigravity_usage_poll: None,
             dashboard: None,
             sidebar_stats: None,
@@ -2285,26 +2323,54 @@ impl Workspace {
         was_current: bool,
         cx: &mut Context<Self>,
     ) -> usize {
-        let reusable = self.projects[project].threads.iter().position(|thread| {
-            thread.is_blank()
-                && thread.agent == agent
-                && thread.disabled_skills == disabled_skills
-                && self.pending_draft_owner != Some(thread.id)
-                && self
-                    .drafts
-                    .get(&thread.id)
-                    .is_none_or(|draft| {
+        let reusable = self.projects[project]
+            .threads
+            .iter()
+            .position(|thread| {
+                thread.is_blank()
+                    && thread.agent == agent
+                    && thread.disabled_skills == disabled_skills
+                    && self.pending_draft_owner != Some(thread.id)
+                    && self.drafts.get(&thread.id).is_none_or(|draft| {
                         draft.composer.read(cx).value().trim().is_empty() && draft.images.is_empty()
                     })
-                && self.pending_handoff_seed.as_ref().is_none_or(|(id, _)| *id != thread.id)
-                && (self.draft_owner != Some(thread.id)
-                    || (self.composer.read(cx).value().trim().is_empty()
-                        && self.composer_images.is_empty()))
-        });
+                    && self.pending_handoff_seed.as_ref().is_none_or(|(id, _)| *id != thread.id)
+                    && (self.draft_owner != Some(thread.id)
+                        || (self.composer.read(cx).value().trim().is_empty()
+                            && self.composer_images.is_empty()))
+            })
+            .or_else(|| {
+                self.projects[project].threads.iter().position(|thread| {
+                    thread.is_blank()
+                        && thread.disabled_skills == disabled_skills
+                        && self.pending_draft_owner != Some(thread.id)
+                        && self.drafts.get(&thread.id).is_none_or(|draft| {
+                            draft.composer.read(cx).value().trim().is_empty()
+                                && draft.images.is_empty()
+                        })
+                        && self.pending_handoff_seed.as_ref().is_none_or(|(id, _)| *id != thread.id)
+                        && (self.draft_owner != Some(thread.id)
+                            || (self.composer.read(cx).value().trim().is_empty()
+                                && self.composer_images.is_empty()))
+                })
+            });
 
         if let Some(blank) = reusable {
+            let thread = &mut self.projects[project].threads[blank];
+            if thread.agent != agent {
+                thread.agent = agent;
+                thread.session = None;
+                thread.session_id = None;
+                thread.ready = false;
+                thread.settings.clear();
+                thread.picks.clear();
+                thread.defaults.clear();
+                thread.commands.clear();
+                thread.usage = None;
+                thread.cost = None;
+                thread.invalidate_context_audit();
+            }
             if let Some(picks) = picks {
-                let thread = &mut self.projects[project].threads[blank];
                 Self::apply_thread_picks(thread, picks);
             }
             blank
@@ -2972,6 +3038,30 @@ impl Workspace {
         self.thread_delete_armed = None;
         self.save_soon(cx);
         cx.notify();
+    }
+
+    pub(super) fn arm_or_delete_thread(
+        &mut self,
+        proj_idx: usize,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let exists = self
+            .projects
+            .get(proj_idx)
+            .is_some_and(|p| p.threads.iter().any(|t| t.id == id));
+        if !exists {
+            self.thread_delete_armed = None;
+            cx.notify();
+            return;
+        }
+        if self.thread_delete_armed != Some(id) {
+            self.thread_delete_armed = Some(id);
+            cx.notify();
+            return;
+        }
+        self.delete_thread(proj_idx, id, window, cx);
     }
 
     pub(super) fn delete_thread(
@@ -4771,6 +4861,12 @@ impl Workspace {
             .flatten()
             .filter(|a| a.uses_antigravity_adapter())
             .cloned();
+        let grok_turn_end = matches!(&event, Event::TurnEnded(_))
+            && self
+                .settings
+                .agents
+                .get(agent_index)
+                .is_some_and(|a| a.uses_grok_adapter());
         if let Event::RateLimit(limits) = &event {
             if let Some(store) = &mut self.store {
                 store.note_limits(self.settings.agents.get(agent_index).map_or("", |a| a.name.as_str()), limits);
@@ -4889,8 +4985,55 @@ impl Workspace {
             Event::Tool { id, .. } => Some(id.clone()),
             _ => None,
         };
+        let is_settings_update = matches!(&event, Event::Settings(_));
         if !auto_answered {
             thread.apply(event);
+        }
+        if current && is_settings_update {
+            self.effort_slider.reset();
+            let has_effort = thread
+                .settings
+                .iter()
+                .any(|s| s.role == crate::agent::Role::Effort);
+            if !has_effort && self.effort_open {
+                self.effort_open = false;
+                self.effort_motion = None;
+                self.effort_anchor = None;
+            }
+            // Restore remembered effort for the newly active `(agent, model)` when valid.
+            if let Some((effort_id, current_effort, saved_effort)) = self
+                .settings
+                .agents
+                .get(thread.agent)
+                .and_then(|agent| {
+                    let model_id = thread
+                        .settings
+                        .iter()
+                        .find(|s| s.role == crate::agent::Role::Model)?
+                        .current
+                        .clone();
+                    let effort = thread
+                        .settings
+                        .iter()
+                        .find(|s| s.role == crate::agent::Role::Effort)?;
+                    let key = format!("{}::{model_id}", agent.name);
+                    let saved = self.settings.model_effort.get(&key)?.clone();
+                    effort
+                        .choices
+                        .iter()
+                        .any(|c| c.id == saved)
+                        .then_some((effort.id.clone(), effort.current.clone(), saved))
+                })
+                && saved_effort != current_effort
+            {
+                if let Some(s) = thread.settings.iter_mut().find(|s| s.id == effort_id) {
+                    s.current = saved_effort.clone();
+                }
+                thread.send(Command::Set {
+                    setting: effort_id,
+                    choice: saved_effort,
+                });
+            }
         }
         let subagent_to_tail = tool_event_id.and_then(|tool_call_id| {
             let turn_start = thread.active_turn_start().unwrap_or(0);
@@ -4955,6 +5098,9 @@ impl Workspace {
         }
         if let Some(spec) = antigravity_turn_end {
             self.refresh_antigravity_usage_for(spec, cx);
+        }
+        if grok_turn_end && self.grok_usage.webview.is_some() {
+            self.refresh_grok_usage(false, cx);
         }
         if let Some(turn_block) = finished_turn_block {
             let turn_meta = self
@@ -5278,7 +5424,7 @@ impl Workspace {
         let Some(thread) = self.current_thread() else {
             return;
         };
-        if thread.blocks.is_empty() {
+        if thread.is_blank() {
             self.set_agent(agent, cx);
             return;
         }
@@ -5538,10 +5684,25 @@ impl Workspace {
         // A paired probe must not publish after the selected model/effort has changed.
         self.reset_skill_measurement();
         let mut remembered = None;
+        let mut model_effort_update = None;
         if let Some(thread) = self.current_thread_mut() {
+            let role = thread
+                .settings
+                .iter()
+                .find(|s| s.id == setting)
+                .map(|s| s.role);
             // Show the pick at once; the agent's reply settles what it really is.
             if let Some(s) = thread.settings.iter_mut().find(|s| s.id == setting) {
                 s.current = choice.clone();
+            }
+            if role == Some(crate::agent::Role::Effort)
+                && let Some(model_id) = thread
+                    .settings
+                    .iter()
+                    .find(|s| s.role == crate::agent::Role::Model)
+                    .map(|s| s.current.clone())
+            {
+                model_effort_update = Some((thread.agent, model_id, choice.clone()));
             }
             thread.send(Command::Set { setting, choice });
             remembered = Some((thread.agent, thread.current_picks()));
@@ -5552,6 +5713,13 @@ impl Workspace {
             && let Some(name) = self.settings.agents.get(agent).map(|spec| spec.name.clone())
         {
             self.settings.agent_picks.insert(name, picks);
+            if let Some((eff_agent, model_id, effort_val)) = model_effort_update
+                && let Some(eff_name) = self.settings.agents.get(eff_agent).map(|spec| spec.name.clone())
+            {
+                self.settings
+                    .model_effort
+                    .insert(format!("{eff_name}::{model_id}"), effort_val);
+            }
             let _ = self.settings.save();
         }
         self.save_soon(cx);
@@ -6617,6 +6785,13 @@ impl Workspace {
                 let final_text = Self::attach_pending_thread_context(t, text);
                 t.submit(shown, final_text, false);
                 t.queued.extend(held_queued);
+                s.launched_user_block = Some((thread_id, block_idx, Instant::now()));
+                if let Some(flight) = s.prompt_flight.borrow_mut().as_mut()
+                    && flight.thread_id == thread_id
+                    && flight.block_index.is_none()
+                {
+                    flight.block_index = Some(block_idx);
+                }
                 s.save_soon(cx);
                 cx.notify();
             });
@@ -6887,9 +7062,24 @@ impl Workspace {
             text
         };
         let thread = &self.projects[project].threads[index];
-        if thread.blocks.is_empty() && thread.problem.is_none() {
+        let now = Instant::now();
+        let was_empty = thread.blocks.is_empty() && thread.problem.is_none();
+        self.composer_launch_at = Some(now);
+        self.anchors.borrow_mut().remove("launched-user-bounds");
+        if !crate::motion::reduced() && !shown.trim().is_empty() {
+            *self.prompt_flight.borrow_mut() = Some(PromptFlight {
+                thread_id,
+                text: shown.clone().into(),
+                started_at: now,
+                was_empty,
+                block_index: None,
+                landed_at: None,
+            });
+        }
+        if was_empty {
             let from = self.anchors.borrow().get("composer-box").copied();
             self.composer_motion.capture(from);
+            *self.empty_dissolve.borrow_mut() = Some((thread_id, None));
         }
         if thread.session.is_none() {
             self.connect(project, index, cx);
@@ -6952,17 +7142,31 @@ impl Workspace {
             }
         } else {
             let thread = &mut self.projects[project].threads[index];
+            let block_idx = thread.blocks.len();
             let final_text = Self::attach_pending_thread_context(thread, text);
+            let mut pushed = false;
             if steer_now {
                 if thread.can_steer_now() {
                     let _ = thread.steer_now(shown, final_text);
+                    pushed = true;
                 } else if thread.can_interrupt_now() {
                     let _ = thread.interrupt_now(shown, final_text);
+                    pushed = true;
                 } else {
                     thread.queue_steer(shown, final_text);
                 }
             } else {
                 thread.submit(shown, final_text, false);
+                pushed = true;
+            }
+            if pushed {
+                self.launched_user_block = Some((thread_id, block_idx, Instant::now()));
+                if let Some(flight) = self.prompt_flight.borrow_mut().as_mut()
+                    && flight.thread_id == thread_id
+                    && flight.block_index.is_none()
+                {
+                    flight.block_index = Some(block_idx);
+                }
             }
         }
         // `set_value` retains input history; cap mention metadata to the 32 most
@@ -7031,6 +7235,7 @@ impl Workspace {
             *entry = entry.wrapping_add(1);
             *entry
         };
+        let ui_lint_tier = self.settings.ui_lint_tier;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -7047,11 +7252,12 @@ impl Workspace {
                             );
                         }
                     }
-                    crate::shadow_verifier::verify_project_sync(
+                    crate::shadow_verifier::verify_project_sync_with_ui_lint(
                         &root,
                         &touched_files,
                         &lsp_errors,
                         dev_crash.as_deref(),
+                        ui_lint_tier,
                     )
                 })
                 .await;
@@ -7360,8 +7566,16 @@ impl Workspace {
             }
         } else {
             let thread = &mut self.projects[project].threads[index];
+            let block_idx = thread.blocks.len();
             let final_text = Self::attach_pending_thread_context(thread, text);
             thread.submit(shown, final_text, false);
+            self.launched_user_block = Some((thread_id, block_idx, Instant::now()));
+            if let Some(flight) = self.prompt_flight.borrow_mut().as_mut()
+                && flight.thread_id == thread_id
+                && flight.block_index.is_none()
+            {
+                flight.block_index = Some(block_idx);
+            }
         }
         self.active = 0;
         self.follow = true;
@@ -9263,6 +9477,7 @@ impl Render for Workspace {
                     .child(main_pane),
             );
         self.observe_prototype_visibility(cx);
+        self.observe_grok_usage_visibility(cx);
         // Keep a single stable row container for body and main so toggling either
         // sidebar never swaps parent element types or remounts the opposite pane.
         let side_inner = if self.side_open || self.side_motion.is_some() {
@@ -9549,6 +9764,18 @@ impl Render for Workspace {
             // Escape interrupts the agent, as the transcript says it will.
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
                 let key = e.keystroke.key.as_str();
+                if key == "c"
+                    && e.keystroke.modifiers.platform
+                    && !(e.keystroke.modifiers.control
+                        || e.keystroke.modifiers.alt
+                        || e.keystroke.modifiers.function
+                        || e.keystroke.modifiers.shift)
+                    && let Some((path, _)) = s.preview_image.clone()
+                {
+                    cx.stop_propagation();
+                    s.copy_image_to_clipboard(&path, window.mouse_position(), cx);
+                    return;
+                }
                 // ⌘ C copies the transcript's selection once a click there took focus from the composer.
                 if key == "c" && e.keystroke.modifiers.platform && s.focus.is_focused(window) {
                     // What's selected in a hover card comes first: it was selected last.
@@ -9788,9 +10015,6 @@ impl Render for Workspace {
                                 .child(
                                     div()
                                         .id("usage-popover-hover")
-                                        .on_hover(cx.listener(|s, hovered: &bool, _, cx| {
-                                            s.set_usage_hovered(false, *hovered, cx);
-                                        }))
                                         .child(
                                             crate::motion::entrance(
                                                 SharedString::from(format!(

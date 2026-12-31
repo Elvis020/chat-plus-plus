@@ -40,6 +40,8 @@ pub(crate) mod antigravity_usage;
 const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
 const ANTIGRAVITY_COMMAND: &str = "agy";
+const GROK_ACP_PACKAGE: &str = "@xai-official/grok";
+const GROK_COMMAND: &str = "grok";
 
 /// Whether a built-in provider appears to have local credentials ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,12 +67,13 @@ impl AgentSpec {
             args: args.iter().map(|a| a.to_string()).collect(),
         }
     }
-    /// Claude Code, Codex, and Antigravity (Gemini), through their ACP adapters.
+    /// Claude Code, Codex, Antigravity (Gemini), and Grok, through their ACP adapters.
     pub fn defaults() -> Vec<Self> {
         vec![
             Self::new("Claude Code", "npx", &["-y", CLAUDE_ACP_PACKAGE]),
             Self::new("Codex", "npx", &["-y", CODEX_ACP_PACKAGE]),
             Self::new("Antigravity (Gemini)", ANTIGRAVITY_COMMAND, &["acp"]),
+            Self::new("Grok", "npx", &["-y", GROK_ACP_PACKAGE, "agent", "stdio"]),
         ]
     }
 
@@ -99,6 +102,9 @@ impl AgentSpec {
             }
             if s.contains("gemini") || s.contains("antigravity") || s == ANTIGRAVITY_COMMAND || s.ends_with("/agy") {
                 return Some(crate::icons::Glyph::Gemini);
+            }
+            if s.contains("grok") || s.contains("xai") || s == GROK_COMMAND || s.ends_with("/grok") {
+                return Some(crate::icons::Glyph::Grok);
             }
         }
         None
@@ -139,6 +145,15 @@ impl AgentSpec {
             ))
         } else if self.uses_antigravity_adapter() {
             Some((self.command.clone(), vec!["acp".into(), "--login".into()]))
+        } else if self.uses_grok_adapter() {
+            if Path::new(&self.command).file_name() == Some(OsStr::new(GROK_COMMAND)) {
+                Some((self.command.clone(), vec!["login".into()]))
+            } else {
+                Some((
+                    "npx".into(),
+                    vec!["-y".into(), GROK_ACP_PACKAGE.into(), "login".into()],
+                ))
+            }
         } else {
             None
         }
@@ -163,6 +178,12 @@ impl AgentSpec {
                     vec!["auth".into(), "login".into()],
                 ));
             }
+        } else if self.uses_grok_adapter() {
+            if let Some(grok) = resolve_program(GROK_COMMAND, path)
+                .or_else(|| cached_npx_bin(GROK_ACP_PACKAGE, GROK_COMMAND))
+            {
+                return Ok((grok.to_string_lossy().into_owned(), vec!["login".into()]));
+            }
         }
         let Some((program, args)) = self.sign_in_program() else {
             return Err(format!("`{}` does not have a built-in login command", self.name));
@@ -181,6 +202,10 @@ impl AgentSpec {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+        let grok_home = std::env::var_os("GROK_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".grok")));
         let has_env = |name: &str| {
             std::env::var(name)
                 .map(|v| !v.trim().is_empty())
@@ -190,9 +215,11 @@ impl AgentSpec {
             self,
             home.as_deref(),
             codex_home.as_deref(),
+            grok_home.as_deref(),
             has_env("OPENAI_API_KEY"),
             has_env("ANTHROPIC_API_KEY"),
             has_env("GEMINI_API_KEY") || has_env("GOOGLE_API_KEY"),
+            has_env("XAI_API_KEY"),
         )
     }
 
@@ -226,6 +253,14 @@ impl AgentSpec {
         Path::new(&self.command).file_name() == Some(OsStr::new(ANTIGRAVITY_COMMAND))
             && self.args.iter().any(|arg| arg == "acp")
     }
+
+    pub(crate) fn uses_grok_adapter(&self) -> bool {
+        Path::new(&self.command).file_name() == Some(OsStr::new(GROK_COMMAND))
+            || self.args.iter().any(|arg| {
+                arg == GROK_ACP_PACKAGE
+                    || arg.strip_prefix(GROK_ACP_PACKAGE).is_some_and(|suffix| suffix.starts_with('@'))
+            })
+    }
 }
 
 fn shell_quote(value: &str) -> String {
@@ -247,7 +282,7 @@ fn shell_quote(value: &str) -> String {
 fn local_bin_path(command: &str) -> Option<PathBuf> {
     if !matches!(
         command,
-        ANTIGRAVITY_COMMAND | "codex" | "claude" | "codex-acp" | "claude-agent-acp"
+        ANTIGRAVITY_COMMAND | GROK_COMMAND | "codex" | "claude" | "codex-acp" | "claude-agent-acp"
     ) {
         return None;
     }
@@ -325,6 +360,16 @@ fn resolve_agent_launch(
         {
             return Ok((bin, Vec::new()));
         }
+        if let Some((first, rest)) = non_yes_args.split_first()
+            && (*first == GROK_ACP_PACKAGE
+                || first
+                    .strip_prefix(GROK_ACP_PACKAGE)
+                    .is_some_and(|suffix| suffix.starts_with('@')))
+            && let Some(bin) = resolve_program(GROK_COMMAND, path)
+                .or_else(|| cached_npx_bin(GROK_ACP_PACKAGE, GROK_COMMAND))
+        {
+            return Ok((bin, rest.iter().map(|arg| (*arg).to_string()).collect()));
+        }
     }
     let command = resolve_program(&spec.command, path)
         .ok_or_else(|| missing_program_message(&spec.command, path))?;
@@ -335,9 +380,11 @@ fn auth_status_for(
     spec: &AgentSpec,
     home: Option<&Path>,
     codex_home: Option<&Path>,
+    grok_home: Option<&Path>,
     env_openai: bool,
     env_anthropic: bool,
     env_gemini: bool,
+    env_xai: bool,
 ) -> AuthStatus {
     if spec.uses_codex_adapter() {
         if env_openai {
@@ -414,6 +461,23 @@ fn auth_status_for(
                     .is_some_and(|s| !s.trim().is_empty())
             });
         return if has_oauth_creds || has_onboarding || has_acp_auth {
+            AuthStatus::SignedIn
+        } else {
+            AuthStatus::SignedOut
+        };
+    }
+    if spec.uses_grok_adapter() {
+        if env_xai {
+            return AuthStatus::SignedIn;
+        }
+        let signed_in = grok_home
+            .and_then(|dir| std::fs::read_to_string(dir.join("auth.json")).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|json| {
+                json.as_object()
+                    .is_some_and(|obj| !obj.is_empty())
+            });
+        return if signed_in {
             AuthStatus::SignedIn
         } else {
             AuthStatus::SignedOut
@@ -1034,9 +1098,11 @@ pub fn connect(
 /// Added to the agent's system prompt: in this app a plan belongs in the
 /// Context panel, which is fed by the agent's task-list tools, not in a file.
 const PLANNING_PROMPT: &str = "You are running inside a chat app that shows your task list as a live checklist in \
-the chat and Context panel. For any multi-step task (3 or more distinct steps) or when the user asks you to plan, \
-record your sub-tasks upfront with your task-list tool (update_steps, TodoWrite, update_plan, or TaskCreate and TaskUpdate), \
-using short imperative sub-task titles (2 to 6 words each), and update each sub-task status one at a time as you work. Do not \
+the chat and Context panel. For any coding task, bug fix, feature, or multi-step change (2 or more steps, or any task \
+that edits files or runs build/test commands), ALWAYS record your sub-tasks upfront with your task-list tool \
+(update_steps, TodoWrite, update_plan, or TaskCreate and TaskUpdate) BEFORE editing files or running commands. \
+Use short imperative sub-task titles (2 to 6 words each) and update each sub-task status one at a time as you work \
+(in_progress -> completed). Only skip the task list for pure one-turn Q&A or single-file read-only lookups. Do not \
 write the plan to a Markdown or other file in the project unless the user explicitly asks for a file or document.
 
 The chat draws images inline. To show the user an image file (a screenshot, a chart, a rendered design), write a \
@@ -1071,11 +1137,14 @@ pub const MANUAL_GIT_GUIDANCE: &str = "Manual git workflow in Chat: This work fo
 when the user explicitly asks, but NEVER run `git push` or `gh pr` directly. \
 After committing locally, provide a copy-pasteable `sh` command block for `git push` if the user wants to push manually.";
 
-/// Optional zero-round-trip hint format for concrete post-turn next-step pills.
-pub const NEXT_STEPS_GUIDANCE: &str = "Optional next-step chips: Only when there is a concrete, high-signal, non-obvious next action \
-tied to a specific file, symbol, bug, or choice you offered (0 to 2 items max), append a single hidden HTML comment on the very last line of your reply: \
-<!-- next: [{\"label\":\"2-5 word chip\",\"prompt\":\"Specific executable prompt naming the file or symbol\"}] -->. \
-Omit this comment completely for simple Q&A, greetings, or completed tasks with no clear next step. \
+/// Proactive zero-round-trip hint format for concrete post-turn next-step pills.
+pub const NEXT_STEPS_GUIDANCE: &str = "Next-step suggestion chips: At the end of every substantive reply \
+(code edits, debugging, planning, research, reviews, or whenever you offer choices or ask a follow-up question), \
+append 2 to 3 concrete, immediately useful next-step chips as a single hidden HTML comment on the very last line: \
+<!-- next: [{\"label\":\"2-5 word chip\",\"prompt\":\"Specific executable prompt naming the file, symbol, or choice\"}] -->. \
+Make each chip a natural next move the user would likely click right now (e.g. implementing a proposed fix, running targeted tests, \
+committing changes, checking a related caller/file, or picking one of the options you presented). \
+Omit only for trivial greetings or one-line acknowledgments. \
 Never emit generic filler such as \"Explain more\", \"Summarize\", \"Add documentation\", \"Refactor for readability\", or \"Any other questions\".";
 
 fn contains_token(lower: &str, needle: &str) -> bool {
@@ -1372,7 +1441,7 @@ fn session_meta_with_guidance(
     project_priming_text: Option<&str>,
     disabled_skills: &[PathBuf],
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    if spec.uses_claude_adapter() || spec.uses_antigravity_adapter() {
+    if spec.uses_claude_adapter() || spec.uses_antigravity_adapter() || spec.uses_grok_adapter() {
         let mut meta = serde_json::Map::new();
         let mut prompt = PLANNING_PROMPT.to_string();
         prompt.push_str("\n\n");
@@ -1598,15 +1667,61 @@ async fn run(
     // screen, so those are dropped until the load answers.
     let replaying = Arc::new(AtomicBool::new(false));
     let plan_mode = Arc::new(AtomicBool::new(false));
+    let is_grok = spec.uses_grok_adapter();
+    let now_epoch_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    };
+    let turn_seq = Arc::new(AtomicU64::new(0));
+    let turn_saw_text = Arc::new(AtomicBool::new(false));
+    let turn_last_activity = Arc::new(AtomicU64::new(now_epoch_ms()));
+    let turn_running_tools: Arc<Mutex<std::collections::HashSet<String>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
     Client
         .v1()
         .name("chat")
         .on_receive_notification(
             {
                 let (events, replaying) = (events.clone(), replaying.clone());
+                let (turn_saw_text, turn_last_activity, turn_running_tools) = (
+                    turn_saw_text.clone(),
+                    turn_last_activity.clone(),
+                    turn_running_tools.clone(),
+                );
                 async move |notification: SessionNotification, _cx| {
                     if replaying.load(Ordering::SeqCst) {
                         return Ok(());
+                    }
+                    turn_last_activity.store(now_epoch_ms(), Ordering::SeqCst);
+                    match &notification.update {
+                        SessionUpdate::AgentMessageChunk(_) => {
+                            turn_saw_text.store(true, Ordering::SeqCst);
+                        }
+                        SessionUpdate::ToolCall(call) => {
+                            let id = call.tool_call_id.to_string();
+                            let mut tools = turn_running_tools.lock().unwrap_or_else(|e| e.into_inner());
+                            if matches!(call.status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+                                tools.remove(&id);
+                            } else {
+                                tools.insert(id);
+                            }
+                        }
+                        SessionUpdate::ToolCallUpdate(update) => {
+                            let id = update.tool_call_id.to_string();
+                            let mut tools = turn_running_tools.lock().unwrap_or_else(|e| e.into_inner());
+                            match update.fields.status {
+                                Some(ToolCallStatus::Completed | ToolCallStatus::Failed) => {
+                                    tools.remove(&id);
+                                }
+                                Some(ToolCallStatus::Pending | ToolCallStatus::InProgress) => {
+                                    tools.insert(id);
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
                     }
                     if let Some(event) = translate(notification.update) {
                         let _ = events.unbounded_send(event);
@@ -1727,6 +1842,77 @@ async fn run(
                         let request = PromptRequest::new(session_id.clone(), prompt(outgoing, images));
                         let response = connection.send_request(request);
                         let (events, spec) = (events.clone(), spec.clone());
+                        let this_turn = turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        turn_saw_text.store(false, Ordering::SeqCst);
+                        turn_last_activity.store(now_epoch_ms(), Ordering::SeqCst);
+                        turn_running_tools.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        let turn_ended = Arc::new(AtomicBool::new(false));
+                        let watchdog_finished = Arc::new(AtomicBool::new(false));
+                        if is_grok {
+                            let (
+                                connection,
+                                session_id,
+                                events,
+                                turn_seq,
+                                turn_saw_text,
+                                turn_last_activity,
+                                turn_running_tools,
+                                waiting,
+                                asking,
+                                turn_ended,
+                                watchdog_finished,
+                            ) = (
+                                connection.clone(),
+                                session_id.clone(),
+                                events.clone(),
+                                turn_seq.clone(),
+                                turn_saw_text.clone(),
+                                turn_last_activity.clone(),
+                                turn_running_tools.clone(),
+                                waiting.clone(),
+                                asking.clone(),
+                                turn_ended.clone(),
+                                watchdog_finished.clone(),
+                            );
+                            connection.clone().spawn(async move {
+                                const POST_TEXT_IDLE_MS: u64 = 10_000;
+                                loop {
+                                    sleep_ms(1_000).await;
+                                    if turn_ended.load(Ordering::SeqCst)
+                                        || turn_seq.load(Ordering::SeqCst) != this_turn
+                                    {
+                                        break;
+                                    }
+                                    if !turn_saw_text.load(Ordering::SeqCst) {
+                                        continue;
+                                    }
+                                    let tools_busy = !turn_running_tools
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .is_empty();
+                                    let waiting_user = !waiting.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                                        || !asking.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                                    if tools_busy || waiting_user {
+                                        continue;
+                                    }
+                                    let idle_ms = now_epoch_ms()
+                                        .saturating_sub(turn_last_activity.load(Ordering::SeqCst));
+                                    if idle_ms < POST_TEXT_IDLE_MS {
+                                        continue;
+                                    }
+                                    // Grok's stdio ACP adapter occasionally stalls after streaming
+                                    // its complete reply without resolving `session/prompt`.
+                                    watchdog_finished.store(true, Ordering::SeqCst);
+                                    let _ = connection.send_notification(CancelNotification::new(session_id.clone()));
+                                    sleep_ms(1_500).await;
+                                    if !turn_ended.swap(true, Ordering::SeqCst) {
+                                        let _ = events.unbounded_send(Event::TurnEnded(Ok(Stop::Finished)));
+                                    }
+                                    break;
+                                }
+                                Ok(())
+                            })?;
+                        }
                         connection.spawn(async move {
                             let result = response.block_task().await;
                             // A turn stopped by a usage limit says which, and when it lifts.
@@ -1742,15 +1928,20 @@ async fn run(
                                     let _ = events.unbounded_send(Event::TurnUsage(spent));
                                 }
                             }
-                            let _ = events.unbounded_send(Event::TurnEnded(match result {
-                                Ok(response) => Ok(match response.stop_reason {
-                                    StopReason::EndTurn => Stop::Finished,
-                                    StopReason::Cancelled => Stop::Cancelled,
-                                    StopReason::Refusal => Stop::Refused,
-                                    _ => Stop::Limit,
-                                }),
-                                Err(e) => Err(spec.failure(e)),
-                            }));
+                            if !turn_ended.swap(true, Ordering::SeqCst) {
+                                let _ = events.unbounded_send(Event::TurnEnded(match result {
+                                    Ok(response) => Ok(match response.stop_reason {
+                                        StopReason::EndTurn => Stop::Finished,
+                                        StopReason::Cancelled if watchdog_finished.load(Ordering::SeqCst) => {
+                                            Stop::Finished
+                                        }
+                                        StopReason::Cancelled => Stop::Cancelled,
+                                        StopReason::Refusal => Stop::Refused,
+                                        _ => Stop::Limit,
+                                    }),
+                                    Err(e) => Err(spec.failure(e)),
+                                }));
+                            }
                             Ok(())
                         })?;
                     }
@@ -1967,7 +2158,7 @@ fn codex_config_with_guidance(
         );
         append_developer_instruction(
             &mut config,
-            "Optional next-step chips:",
+            "Next-step suggestion chips:",
             NEXT_STEPS_GUIDANCE,
         );
     }
@@ -2066,20 +2257,25 @@ fn settings(options: Vec<SessionConfigOption>, modes: Option<SessionModeState>) 
                 SessionConfigSelectOptions::Grouped(groups) => groups.into_iter().flat_map(|g| g.options).collect(),
                 _ => Vec::new(),
             };
+            let role = match option.category {
+                Some(SessionConfigOptionCategory::Mode) => Role::Mode,
+                Some(SessionConfigOptionCategory::Model) => Role::Model,
+                Some(SessionConfigOptionCategory::ThoughtLevel) => Role::Effort,
+                _ => Role::Other,
+            };
+            let mut choices: Vec<Choice> = choices
+                .into_iter()
+                .map(|c| Choice { id: c.value.to_string(), name: c.name, detail: c.description })
+                .collect();
+            if role == Role::Effort {
+                sort_effort_choices(&mut choices);
+            }
             Some(Setting {
                 id: option.id.to_string(),
                 name: option.name,
-                role: match option.category {
-                    Some(SessionConfigOptionCategory::Mode) => Role::Mode,
-                    Some(SessionConfigOptionCategory::Model) => Role::Model,
-                    Some(SessionConfigOptionCategory::ThoughtLevel) => Role::Effort,
-                    _ => Role::Other,
-                },
+                role,
                 current: select.current_value.to_string(),
-                choices: choices
-                    .into_iter()
-                    .map(|c| Choice { id: c.value.to_string(), name: c.name, detail: c.description })
-                    .collect(),
+                choices,
             })
         })
         .collect();
@@ -2102,7 +2298,113 @@ fn settings(options: Vec<SessionConfigOption>, modes: Option<SessionModeState>) 
             },
         );
     }
+    if let Some(model_name) = out
+        .iter()
+        .find(|s| s.role == Role::Model)
+        .map(|s| format!("{} {}", s.current, s.current_name()))
+    {
+        tailor_grok_effort_settings(&mut out, &model_name);
+    }
     out
+}
+
+/// Tailor reasoning-effort choices to the selected Grok model when the Grok ACP
+/// adapter advertises a generic 4-stop list across all models.
+fn tailor_grok_effort_settings(settings: &mut Vec<Setting>, model: &str) {
+    let m = model.to_ascii_lowercase();
+    if !m.contains("grok") {
+        return;
+    }
+    if m.contains("4.1-fast") || m.contains("non-reasoning") {
+        settings.retain(|s| s.role != Role::Effort);
+        return;
+    }
+    let Some(effort) = settings.iter_mut().find(|s| s.role == Role::Effort) else {
+        return;
+    };
+    let (allowed, fallback): (&[&str], &str) = if m.contains("4.7") || m.contains("4.6") {
+        (&["low", "medium", "high", "xhigh"], "high")
+    } else if m.contains("4.5") || m.contains("3-mini") {
+        (&["low", "medium", "high"], "high")
+    } else if m.contains("4.3") {
+        (&["none", "low", "medium"], "low")
+    } else {
+        return;
+    };
+
+    if allowed.contains(&"none")
+        && !effort
+            .choices
+            .iter()
+            .any(|c| c.id.eq_ignore_ascii_case("none"))
+    {
+        effort.choices.push(Choice {
+            id: "none".into(),
+            name: "None".into(),
+            detail: Some("Disable reasoning for fastest responses".into()),
+        });
+    }
+
+    effort.choices.retain(|c| {
+        let id = c.id.to_ascii_lowercase();
+        allowed.iter().any(|ok| id == *ok)
+    });
+    sort_effort_choices(&mut effort.choices);
+
+    if !effort
+        .choices
+        .iter()
+        .any(|c| c.id.eq_ignore_ascii_case(&effort.current))
+        && let Some(next) = effort
+            .choices
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(fallback))
+            .or_else(|| effort.choices.last())
+    {
+        effort.current = next.id.clone();
+    }
+}
+
+/// Order reasoning-effort choices from lowest to highest depth so the effort
+/// slider always fills left-to-right regardless of how an ACP adapter lists them.
+fn sort_effort_choices(choices: &mut [Choice]) {
+    fn rank(choice: &Choice) -> u8 {
+        let id = choice.id.to_ascii_lowercase();
+        let name = choice.name.to_ascii_lowercase();
+        let matches_any = |needles: &[&str]| needles.iter().any(|n| id == *n || name == *n);
+        if matches_any(&["none", "off", "disabled"]) {
+            0
+        } else if matches_any(&["minimal", "min", "fast"]) {
+            1
+        } else if matches_any(&["low"]) || id.contains("low") && !id.contains("slow") {
+            2
+        } else if matches_any(&["medium", "med", "balanced", "default"]) || id.contains("med") {
+            3
+        } else if matches_any(&["xhigh", "extra high", "extra_high", "extra-high", "very high", "max"])
+            || id.contains("xhigh")
+            || name.contains("extra high")
+        {
+            5
+        } else if matches_any(&["ultra"]) || id.contains("ultra") {
+            6
+        } else if matches_any(&["high"]) || id.contains("high") {
+            4
+        } else {
+            7
+        }
+    }
+    choices.sort_by_key(rank);
+}
+
+/// Executor-agnostic async sleep: `connection.spawn` runs on GPUI's background
+/// executor (not Tokio), so `tokio::time::sleep` would panic without a reactor.
+async fn sleep_ms(ms: u64) {
+    let (tx, rx) = futures::channel::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
 }
 
 fn text(block: ContentBlock) -> Option<String> {
@@ -2773,12 +3075,14 @@ mod tests {
     /// Drive the stand-in agent through a model switch and a steer during a permission request.
     #[test]
     fn a_signed_out_agent_is_told_apart_with_its_sign_in_command() {
-        let [claude, codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, codex, antigravity, grok] = AgentSpec::defaults().try_into().unwrap();
         let refused = || agent_client_protocol::Error::from(ErrorCode::AUTH_REQUIRED);
         let Failure::SignedOut { agent, command } = claude.failure(refused()) else { panic!() };
         assert_eq!((agent.as_str(), command.as_deref()), ("Claude Code", Some("npx -y @agentclientprotocol/claude-agent-acp --cli auth login")));
         assert!(matches!(codex.failure(refused()), Failure::SignedOut { command: Some(c), .. } if c.contains("codex login")));
         assert!(matches!(antigravity.failure(refused()), Failure::SignedOut { command: Some(c), .. } if c == "agy acp --login"));
+        assert!(matches!(grok.failure(refused()), Failure::SignedOut { command: Some(c), .. } if c == "npx -y @xai-official/grok login"));
+        assert_eq!(grok.brand(), Some(crate::icons::Glyph::Grok));
         let other = AgentSpec::new("Mock", "python3", &["mock-agent.py"]);
         assert_eq!(other.failure(refused()), Failure::SignedOut { agent: "Mock".into(), command: None });
         let broken = agent_client_protocol::Error::from(ErrorCode::INTERNAL_ERROR);
@@ -2787,7 +3091,7 @@ mod tests {
 
     #[test]
     fn same_agent_command_uses_executable_basenames_and_exact_args() {
-        let [claude, codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, codex, antigravity, grok] = AgentSpec::defaults().try_into().unwrap();
         let local_antigravity =
             AgentSpec::new("Local Antigravity", "/Users/TT/.local/bin/agy", &["acp"]);
         let local_claude = AgentSpec::new(
@@ -2795,9 +3099,15 @@ mod tests {
             "/usr/local/bin/npx",
             &["-y", CLAUDE_ACP_PACKAGE],
         );
+        let local_grok = AgentSpec::new(
+            "Team Grok",
+            "/usr/local/bin/npx",
+            &["-y", GROK_ACP_PACKAGE, "agent", "stdio"],
+        );
 
         assert!(local_antigravity.same_agent_command(&antigravity));
         assert!(local_claude.same_agent_command(&claude));
+        assert!(local_grok.same_agent_command(&grok));
         assert!(!local_claude.same_agent_command(&codex));
         assert!(!local_antigravity.same_agent_command(&AgentSpec::new(
             "Different args",
@@ -2876,24 +3186,32 @@ mod tests {
         ));
         let home = root.join("home");
         let codex_home = home.join(".codex");
+        let grok_home = home.join(".grok");
         std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&grok_home).unwrap();
 
-        let [claude, codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, codex, antigravity, grok] = AgentSpec::defaults().try_into().unwrap();
         let custom = AgentSpec::new("Mock", "python3", &["mock-agent.py"]);
 
         // Initially nothing signed in.
-        assert_eq!(auth_status_for(&codex, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedOut);
-        assert_eq!(auth_status_for(&claude, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedOut);
-        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedOut);
-        assert_eq!(auth_status_for(&custom, Some(&home), Some(&codex_home), false, false, false), AuthStatus::Unknown);
+        assert_eq!(auth_status_for(&codex, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::SignedOut);
+        assert_eq!(auth_status_for(&claude, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::SignedOut);
+        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::SignedOut);
+        assert_eq!(auth_status_for(&grok, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::SignedOut);
+        assert_eq!(auth_status_for(&custom, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::Unknown);
+
+        // XAI_API_KEY or ~/.grok/auth.json marks Grok signed in.
+        assert_eq!(auth_status_for(&grok, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, true), AuthStatus::SignedIn);
+        std::fs::write(grok_home.join("auth.json"), r#"{"access_token":"x"}"#).unwrap();
+        assert_eq!(auth_status_for(&grok, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::SignedIn);
 
         // Codex tokens file marks Codex signed in.
         std::fs::write(codex_home.join("auth.json"), r#"{"tokens":{"access_token":"x"}}"#).unwrap();
-        assert_eq!(auth_status_for(&codex, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedIn);
+        assert_eq!(auth_status_for(&codex, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::SignedIn);
 
         // Claude oauthAccount in ~/.claude.json marks Claude signed in.
         std::fs::write(home.join(".claude.json"), r#"{"oauthAccount":{"email":"a@b.c"}}"#).unwrap();
-        assert_eq!(auth_status_for(&claude, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedIn);
+        assert_eq!(auth_status_for(&claude, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::SignedIn);
 
         // Antigravity post-onboarding wizard state alone does NOT mean signed in;
         // onboarding.json must actually report completion.
@@ -2902,15 +3220,15 @@ mod tests {
         std::fs::create_dir_all(&agy_cache).unwrap();
         std::fs::write(agy_dir.join("jetski_state.pbtxt"), "post_onboarding { completed_steps: WELCOME }\n").unwrap();
         std::fs::write(agy_cache.join("onboarding.json"), r#"{"onboardingComplete":false}"#).unwrap();
-        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedOut);
+        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::SignedOut);
 
         std::fs::write(agy_cache.join("onboarding.json"), r#"{"onboardingComplete":true}"#).unwrap();
-        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedIn);
+        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::SignedIn);
 
         // acp-auth-state.json with a methodId also marks Antigravity signed in.
         std::fs::write(agy_cache.join("onboarding.json"), r#"{"onboardingComplete":false}"#).unwrap();
         std::fs::write(agy_cache.join("acp-auth-state.json"), r#"{"methodId":"oauth-personal"}"#).unwrap();
-        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedIn);
+        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), Some(&grok_home), false, false, false, false), AuthStatus::SignedIn);
 
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2964,7 +3282,82 @@ mod tests {
         assert_eq!(program, local_codex.to_string_lossy());
         assert_eq!(args, ["login"]);
 
+        let local_grok = root.join("grok");
+        std::fs::write(&local_grok, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&local_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let grok = AgentSpec::new("Grok", "npx", &["-y", GROK_ACP_PACKAGE, "agent", "stdio"]);
+        let (grok_login_program, grok_login_args) = grok.resolve_login_command(root.to_str()).unwrap();
+        assert_eq!(grok_login_program, local_grok.to_string_lossy());
+        assert_eq!(grok_login_args, ["login"]);
+
+        let (grok_launch_program, grok_launch_args) = resolve_agent_launch(&grok, root.to_str()).unwrap();
+        assert_eq!(grok_launch_program, local_grok);
+        assert_eq!(grok_launch_args, ["agent", "stdio"]);
+
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sort_effort_choices_orders_descending_grok_levels_low_to_high() {
+        let mut choices = vec![
+            Choice { id: "xhigh".into(), name: "Extra High".into(), detail: None },
+            Choice { id: "high".into(), name: "High".into(), detail: None },
+            Choice { id: "medium".into(), name: "Medium".into(), detail: None },
+            Choice { id: "low".into(), name: "Low".into(), detail: None },
+        ];
+        sort_effort_choices(&mut choices);
+        let ids: Vec<&str> = choices.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["low", "medium", "high", "xhigh"]);
+    }
+
+    #[test]
+    fn sleep_ms_works_without_a_tokio_runtime() {
+        block_on(sleep_ms(10));
+    }
+
+    #[test]
+    fn tailor_grok_effort_filters_per_model_and_clamps_current() {
+        let base_effort = || Setting {
+            id: "reasoning_effort".into(),
+            name: "Reasoning".into(),
+            role: Role::Effort,
+            current: "xhigh".into(),
+            choices: vec![
+                Choice { id: "xhigh".into(), name: "Extra High".into(), detail: None },
+                Choice { id: "high".into(), name: "High".into(), detail: None },
+                Choice { id: "medium".into(), name: "Medium".into(), detail: None },
+                Choice { id: "low".into(), name: "Low".into(), detail: None },
+            ],
+        };
+
+        let mut s47 = vec![base_effort()];
+        tailor_grok_effort_settings(&mut s47, "grok-4.7");
+        assert_eq!(
+            s47[0].choices.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(s47[0].current, "xhigh");
+
+        let mut s45 = vec![base_effort()];
+        tailor_grok_effort_settings(&mut s45, "grok-4.5");
+        assert_eq!(
+            s45[0].choices.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["low", "medium", "high"]
+        );
+        assert_eq!(s45[0].current, "high");
+
+        let mut s43 = vec![base_effort()];
+        tailor_grok_effort_settings(&mut s43, "grok-4.3");
+        assert_eq!(
+            s43[0].choices.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["none", "low", "medium"]
+        );
+        assert_eq!(s43[0].current, "low");
+
+        let mut fast = vec![base_effort()];
+        tailor_grok_effort_settings(&mut fast, "grok-4.1-fast");
+        assert!(fast.is_empty());
     }
 
     #[test]
@@ -3345,7 +3738,7 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let [claude, _, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, _, antigravity, _] = AgentSpec::defaults().try_into().unwrap();
         let claude_on = session_meta(&claude, false, false, false, true).unwrap();
         assert!(claude_on["systemPrompt"]["append"]
             .as_str()
@@ -3411,8 +3804,8 @@ mod tests {
         assert!(idx_some.as_deref().is_some_and(|s| s.contains(".codebase-indexer/docs/")));
         assert!(pack_skipped.is_none());
 
-        let [claude, _codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
-        for spec in [&claude, &antigravity] {
+        let [claude, _codex, antigravity, grok] = AgentSpec::defaults().try_into().unwrap();
+        for spec in [&claude, &antigravity, &grok] {
             let meta = session_meta_with_guidance(spec, false, false, true, Some(&pack_summary), &[]).unwrap();
             let append = meta["systemPrompt"]["append"].as_str().unwrap();
             assert!(append.contains(PLANNING_PROMPT), "{} missing PLANNING_PROMPT", spec.name);
@@ -3505,7 +3898,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".claude")).unwrap();
         std::fs::create_dir_all(root.join(".gemini")).unwrap();
 
-        let [claude, codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, codex, antigravity, _grok] = AgentSpec::defaults().try_into().unwrap();
         assert!(!needs_ztk_fallback_guidance(&antigravity, false, Some(&root)));
         assert!(needs_ztk_fallback_guidance(&antigravity, true, Some(&root)));
         assert!(needs_ztk_fallback_guidance(&claude, true, Some(&root)));
@@ -3530,7 +3923,7 @@ mod tests {
 
     #[test]
     fn claude_and_antigravity_session_meta_injects_disabled_skills_directive() {
-        let [claude, _codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, _codex, antigravity, _grok] = AgentSpec::defaults().try_into().unwrap();
         let disabled = vec![
             PathBuf::from("/skills/revisit-ui/SKILL.md"),
             PathBuf::from("/project/.claude/skills/security-review/SKILL.md"),

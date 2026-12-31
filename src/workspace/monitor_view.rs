@@ -782,6 +782,8 @@ impl Workspace {
                     .overflow_hidden()
                     .child(
                         row()
+                            .w_full()
+                            .min_w_0()
                             .flex_shrink_0()
                             .pb(px(6.))
                             .border_b_1()
@@ -791,6 +793,7 @@ impl Workspace {
                             .gap(px(6.))
                             .child(
                                 row()
+                                    .flex_shrink_0()
                                     .gap(px(6.))
                                     .items_center()
                                     .child(
@@ -805,10 +808,15 @@ impl Workspace {
                             )
                             .child(
                                 row()
-                                    .gap(px(6.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .justify_end()
+                                    .gap(px(5.))
                                     .items_center()
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family(crate::theme::mono())
                                             .text_size(px(crate::theme::scaled_ui(9.)))
                                             .text_color(rgb(colors.quiet))
@@ -821,6 +829,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .id("trace-lessons-btn")
+                                            .flex_shrink_0()
                                             .px(px(5.))
                                             .h(px(18.))
                                             .flex()
@@ -868,6 +877,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .id("trace-copy-btn")
+                                            .flex_shrink_0()
                                             .size(px(20.))
                                             .flex()
                                             .items_center()
@@ -982,21 +992,29 @@ impl Workspace {
         let sys_green = if colors.dark { 0x4de09d } else { colors.green };
 
         let token_cap = self.settings.effective_auto_handoff_tokens();
-        let (used, window, handoff_limit, conv_t, tools_t, ovhd_t, sys_t) = self
+        let (used, window, estimated, handoff_limit, conv_t, tools_t, ovhd_t, sys_t) = self
             .current_thread()
             .map(|thread| {
                 let (used, win) = thread.usage.unwrap_or((0, 0));
                 let limit = thread.context_handoff_limit(token_cap).map(|(_, _, lim)| lim);
-                if let Some(a) = &thread.latest_audit {
+                let (u, w, conv_t, tools_t, ovhd_t, sys_t) = if let Some(a) = &thread.latest_audit {
                     let u = if a.used_tokens > 0 { a.used_tokens } else { used };
                     let w = if a.window_size > 0 { a.window_size } else { win };
                     let ovhd = a.instructions_tokens + a.skills_tokens + a.frontmatter_tokens;
-                    (u, w, limit, a.conversation_tokens, a.tool_output_tokens, ovhd, a.system_tokens)
+                    (u, w, a.conversation_tokens, a.tool_output_tokens, ovhd, a.system_tokens)
                 } else {
-                    (used, win, limit, used, 0, 0, 0)
+                    (used, win, used, 0, 0, 0)
+                };
+                if w > 0 {
+                    (u, w, false, limit, conv_t, tools_t, ovhd_t, sys_t)
+                } else if let Some(inferred) = thread.inferred_context_window() {
+                    let est_used = if u > 0 { u } else { conv_t + tools_t + ovhd_t + sys_t };
+                    (est_used, inferred, true, limit, conv_t, tools_t, ovhd_t, sys_t)
+                } else {
+                    (u, w, false, limit, conv_t, tools_t, ovhd_t, sys_t)
                 }
             })
-            .unwrap_or((0, 0, None, 0, 0, 0, 0));
+            .unwrap_or((0, 0, false, None, 0, 0, 0, 0));
 
         let pct = if window > 0 {
             (used as f64 / window as f64 * 100.0).clamp(0.0, 100.0)
@@ -1014,7 +1032,8 @@ impl Workspace {
         };
 
         let summary_text = if window > 0 {
-            format!("{} / {} · {:.0}%", fmt_tok(used), fmt_tok(window), pct)
+            let prefix = if estimated { "~" } else { "" };
+            format!("{prefix}{} / {} · {:.0}%", fmt_tok(used), fmt_tok(window), pct)
         } else {
             "no context snapshot".to_string()
         };
@@ -1616,7 +1635,7 @@ impl Workspace {
                                     .cursor_pointer()
                                     .when(c_sel, |s| {
                                         s.bg(rgb(colors.selected))
-                                            .border_l_2()
+                                            .border_l_2() // ui-lint-ignore: gpui-no-side-stripe
                                             .border_color(rgb(cyan))
                                     })
                                     .hover(|s| s.bg(rgb(colors.hover)))
@@ -1734,7 +1753,7 @@ impl Workspace {
             .gap(px(5.))
             .items_center()
             .cursor_pointer()
-            .border_l_2()
+            .border_l_2() // ui-lint-ignore: gpui-no-side-stripe
             .border_color(if selected {
                 hsla_alpha(cyan, 1.0)
             } else {

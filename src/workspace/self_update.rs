@@ -243,7 +243,7 @@ fn discover_own_repo_with(
 fn installed_app() -> PathBuf {
     std::env::var_os("CHAT_INSTALL_DIR")
         .map_or_else(|| PathBuf::from("/Applications"), PathBuf::from)
-        .join("Chat.app")
+        .join("Chat++.app")
 }
 
 fn build_and_install(repo: &Path, mut progress: impl FnMut(BuildUpdate)) -> Result<(), String> {

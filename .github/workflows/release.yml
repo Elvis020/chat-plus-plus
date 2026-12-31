@@ -36,7 +36,29 @@ jobs:
             target/
           key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Build Chat.app
+      - name: Import Developer ID Certificate
+        if: env.MACOS_CERTIFICATE_P12 != ''
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASS=$(openssl rand -base64 32)
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+      - name: Build Chat++.app
         env:
           CHAT_BUILD_MODE: release
         run: ./scripts/build-app.sh
@@ -46,19 +68,46 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           mkdir -p dist dmg-staging
-          cp -R build/Chat.app dmg-staging/
+          cp -R build/Chat++.app dmg-staging/
           ln -s /Applications dmg-staging/Applications
 
           hdiutil create \
-            -volname "Chat" \
+            -volname "Chat++" \
             -srcfolder dmg-staging \
             -ov -format UDZO \
-            "dist/Chat-${TAG}-macos-arm64.dmg"
+            "dist/Chat++-${TAG}-macos-arm64.dmg"
 
           ditto -c -k --sequesterRsrc --keepParent \
-            build/Chat.app \
-            "dist/Chat-${TAG}-macos-arm64.zip"
+            build/Chat++.app \
+            "dist/Chat++-${TAG}-macos-arm64.zip"
 
+      - name: Notarize and Staple Release Artifacts
+        if: env.MACOS_CERTIFICATE_P12 != '' && env.APPLE_ID != '' && env.APPLE_TEAM_ID != '' && env.APPLE_APP_SPECIFIC_PASSWORD != ''
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          DMG="dist/Chat++-${TAG}-macos-arm64.dmg"
+          ZIP="dist/Chat++-${TAG}-macos-arm64.zip"
+
+          xcrun notarytool submit "$DMG" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait
+          xcrun stapler staple "$DMG"
+
+          xcrun notarytool submit "$ZIP" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait
+
+      - name: Generate Checksums
+        run: |
           (cd dist && shasum -a 256 * > SHA256SUMS.txt)
           ls -lh dist/
 
@@ -66,7 +115,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: Chat ${{ github.event.inputs.tag || github.ref_name }}
+          name: Chat++ ${{ github.event.inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: |
             dist/*.dmg

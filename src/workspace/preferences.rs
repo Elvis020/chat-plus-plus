@@ -14,7 +14,7 @@ use crate::{
     theme::SYSTEM_UI,
 };
 use gpui_component::{
-    Disableable, IconName, Sizable,
+    Disableable, IconName, Sizable, TitleBar,
     button::{Button, ButtonVariants},
     kbd::Kbd,
     radio::Radio,
@@ -59,7 +59,7 @@ const ACTIVITY_MODES: &[(ActivityMode, &str)] =
     &[(ActivityMode::Summary, "Summary"), (ActivityMode::Visible, "Visible"), (ActivityMode::Hidden, "Hidden")];
 
 /// The sidebar beside the page.
-const SIDEBAR: f32 = 210.;
+const SIDEBAR: f32 = 232.;
 
 /// The pages of settings, in the sidebar's order.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -78,6 +78,14 @@ impl Section {
             Section::Editor => "Editor",
             Section::Chat => "Chat",
             Section::Agents => "Agents",
+        }
+    }
+    fn subtitle(self) -> &'static str {
+        match self {
+            Section::Appearance => "Theme, translucency, font families, and interface scaling.",
+            Section::Editor => "Tab width, formatting, and code-reading defaults.",
+            Section::Chat => "Thread behavior, notifications, sound, and composer preferences.",
+            Section::Agents => "ACP coding agents, authentication, and workflow defaults.",
         }
     }
     fn icon(self) -> IconName {
@@ -2427,6 +2435,44 @@ impl Workspace {
         row().items_center().child(dropdown)
     }
 
+    fn ui_lint_tier_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let current = self.settings.ui_lint_tier;
+        let dropdown = self.popover_trigger(
+            "pref-ui-lint-tier",
+            picker(
+                colors,
+                "pref-ui-lint-tier-button",
+                crate::theme::ui_font(),
+                current.label().into(),
+            ),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                crate::ui_lint::UiLintTier::ALL
+                    .iter()
+                    .map(|&tier| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(
+                            Item::new(tier.label())
+                                .checked(s.settings.ui_lint_tier == tier)
+                                .on_click(move |_, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.settings.ui_lint_tier = tier;
+                                        let _ = s.settings.save();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    })
+                    .collect()
+            },
+            cx,
+        );
+        row().items_center().child(dropdown)
+    }
+
     fn voice_sound_picker(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let current = self.settings.voice_sound;
@@ -3438,6 +3484,13 @@ impl Workspace {
             ),
             row(
                 Chat,
+                "Token Efficiency",
+                "UI lint guardrails",
+                "Enforce design-system tokens, reduced motion, focus, and oxlint/outtrue checks in the shadow verifier.",
+                self.ui_lint_tier_picker(cx).into_any_element(),
+            ),
+            row(
+                Chat,
                 "Suggestions",
                 "Auto-send next-step suggestions",
                 "Clicking a suggestion pill sends it immediately. Turn off to fill the composer without submitting (⌥-click or right-click always toggles).",
@@ -3529,22 +3582,41 @@ impl Workspace {
     /// The sidebar: search, then a row per section.
     fn prefs_sidebar(&self, searching: bool, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
-        let mut nav = col().px_2().gap(px(2.));
+        let mut nav = col().gap(px(2.));
         for section in Section::ALL {
             let on = !searching && self.prefs_section == section;
             nav = nav.child(
                 row()
                     .id(SharedString::from(format!("prefs-section-{}", section.title())))
                     .debug_selector(move || format!("prefs-section-{}", section.title()))
-                    .h(px(30.))
-                    .px_2()
-                    .gap_2()
+                    .relative()
+                    .h(px(32.))
+                    .pl(px(10.))
+                    .pr_2()
+                    .gap(px(8.))
                     .rounded(px(colors.corner(6.)))
                     .cursor_pointer()
+                    .text_size(px(crate::theme::scaled_ui(13.)))
                     .text_color(rgb(if on { colors.text } else { colors.muted }))
-                    .when(on, |s| s.bg(rgb(colors.selected)))
+                    .when(on, |s| s.bg(rgb(colors.selected)).font_weight(FontWeight::MEDIUM))
                     .when(!on, |s| s.hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text))))
-                    .child(icon(section.icon()).size(px(14.)).text_color(rgb(if on { colors.blue } else { colors.muted })))
+                    .when(on, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .left(px(-6.))
+                                .top(px(6.))
+                                .w(px(3.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .bg(rgb(colors.blue)),
+                        )
+                    })
+                    .child(
+                        icon(section.icon())
+                            .size(px(14.))
+                            .text_color(rgb(if on { colors.blue } else { colors.muted })),
+                    )
                     .child(section.title())
                     .on_click(cx.listener(move |s, _, window, cx| s.show_prefs_section(section, window, cx))),
             );
@@ -3553,30 +3625,39 @@ impl Workspace {
             .w(px(SIDEBAR))
             .flex_shrink_0()
             .h_full()
-            .bg(rgb(colors.chrome))
-            .border_r_1()
-            .border_color(rgb(colors.border))
+            .pt(px(28.))
+            .pb(px(24.))
+            .pr(px(12.))
             .child(
-                div().p_3().child(
+                div().pb_4().child(
                     gpui_component::input::Input::new(&self.prefs_search)
                         .small()
                         .prefix(icon(IconName::Search).text_color(rgb(colors.muted)))
                         .cleanable(true),
                 ),
             )
+            .child(
+                div()
+                    .px(px(10.))
+                    .pb(px(6.))
+                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.quiet))
+                    .child("SETTINGS"),
+            )
             .child(nav)
             .child(div().flex_1())
             .child(
                 row()
-                    .mx_3()
-                    .py_3()
+                    .pt_3()
+                    .px(px(10.))
                     .gap_2()
                     .border_t_1()
                     .border_color(rgb(colors.border))
                     .text_size(px(crate::theme::scaled_ui(11.5)))
                     .text_color(rgb(colors.quiet))
                     .child(Kbd::new(Keystroke::parse("escape").expect("valid keystroke")))
-                    .child("to close"),
+                    .child("to return to chat"),
             )
     }
 
@@ -3585,11 +3666,35 @@ impl Workspace {
         let query = self.prefs_search.read(cx).value().trim().to_lowercase();
         let searching = !query.is_empty();
         let rows = self.pref_rows(cx);
-        let title = |text: String| div().pt_1().text_size(px(crate::theme::scaled_ui(20.))).font_weight(FontWeight::SEMIBOLD).child(text);
+        let section_header = |heading: String, subtitle: String| {
+            col()
+                .w(px(PAGE))
+                .pb_4()
+                .mb_2()
+                .gap(px(4.))
+                .border_b_1()
+                .border_color(rgb(colors.border))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::scaled_ui(22.)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text))
+                        .child(heading),
+                )
+                .child(
+                    div()
+                        .text_size(px(crate::theme::scaled_ui(13.)))
+                        .text_color(rgb(colors.muted))
+                        .child(subtitle),
+                )
+        };
         let mut page = col().w(px(PAGE));
         if searching {
             let found: Vec<Row> = rows.into_iter().filter(|r| r.matches(&query)).collect();
-            page = page.child(title("Search results".into()));
+            page = page.child(section_header(
+                "Search results".into(),
+                format!("Matching settings for “{query}”."),
+            ));
             if found.is_empty() {
                 page = page.child(label(colors, format!("No settings match “{query}”.")).pt_4());
             }
@@ -3603,7 +3708,10 @@ impl Workspace {
             }
         } else {
             let section = self.prefs_section;
-            page = page.child(title(section.title().into()));
+            page = page.child(section_header(
+                section.title().into(),
+                section.subtitle().into(),
+            ));
             let mut last = None;
             let mut gallery_shown = false;
             for r in rows.into_iter().filter(|r| r.section == section) {
@@ -3639,17 +3747,50 @@ impl Workspace {
                 page = page.child(self.agents_page(colors, cx));
             }
         }
-        let main = col()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+
+        let breadcrumb_leaf = if searching {
+            "Search"
+        } else {
+            self.prefs_section.title()
+        };
+        let top_bar = TitleBar::new()
+            .bg(colors.shell_bg())
+            .border_b_1()
+            .border_color(rgb(colors.border))
             .child(
                 row()
-                    .h(px(48.))
-                    .flex_shrink_0()
-                    .pl(px(40.))
-                    .pr_3()
-                    .gap_2()
+                    .w_full()
+                    .min_w_0()
+                    .pr_2()
+                    .gap(px(8.))
+                    .text_size(px(crate::theme::scaled_ui(13.)))
+                    .child(
+                        row()
+                            .id("close-prefs")
+                            .debug_selector(|| "close-prefs".into())
+                            .gap(px(5.))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(colors.corner(6.)))
+                            .cursor_pointer()
+                            .text_color(rgb(colors.muted))
+                            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                            .tooltip(|w, cx| Tooltip::new("Back to chat · esc").build(w, cx))
+                            .child(icon(IconName::ArrowLeft).size(px(13.)))
+                            .child("Back to chat")
+                            .on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
+                                s.close_prefs_from_click(!e.is_keyboard(), w, cx)
+                            })),
+                    )
+                    .child(div().text_color(rgb(colors.quiet)).child("/"))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text))
+                            .child("Settings"),
+                    )
+                    .child(div().text_color(rgb(colors.quiet)).child("/"))
+                    .child(div().text_color(rgb(colors.muted)).child(breadcrumb_leaf))
                     .child(div().flex_1())
                     .child(
                         Button::new("edit-settings-file")
@@ -3657,39 +3798,43 @@ impl Workspace {
                             .outline()
                             .small()
                             .on_click(cx.listener(|s, _, w, cx| s.edit_settings_file(w, cx))),
-                    )
-                    .child(
-                        Button::new("close-prefs")
-                            .icon(IconName::Close)
-                            .ghost()
-                            .small()
-                            .tooltip("Close · esc")
-                            .on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
-                                s.close_prefs_from_click(!e.is_keyboard(), w, cx)
-                            })),
                     ),
-            )
-            .child(
-                div()
-                    .id("prefs-content")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.prefs_page_scroll)
-                    .px(px(40.))
-                    .pb(px(40.))
-                    .child(page),
             );
-        let scrim = div()
+
+        let body = row()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .justify_center()
+            .child(
+                row()
+                    .w_full()
+                    .max_w(px(1040.))
+                    .h_full()
+                    .px(px(28.))
+                    .child(self.prefs_sidebar(searching, cx))
+                    .child(
+                        div()
+                            .id("prefs-content")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.prefs_page_scroll)
+                            .pl(px(32.))
+                            .pr(px(16.))
+                            .pt(px(28.))
+                            .pb(px(56.))
+                            .child(page),
+                    ),
+            );
+
+        let full_page = col()
             .id("prefs-scrim")
             .debug_selector(|| "prefs-scrim".into())
-            .absolute()
-            .inset_0()
+            .size_full()
             .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(colors.scrim))
+            .bg(rgb(colors.background))
             .track_focus(&self.prefs_focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" {
@@ -3697,36 +3842,14 @@ impl Workspace {
                     s.close_prefs_immediately(w, cx);
                 }
             }))
-            // A click outside the dialog closes it.
-            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.close_prefs(w, cx)))
             .child(
-                div()
-                    .w(px(SIDEBAR + PAGE + 80.))
-                    .max_w(relative(0.94))
-                    .h(px(640.))
-                    .max_h(relative(0.92))
-                    .child(motion::entrance_fill(
-                        "preferences-dialog",
-                        self.prefs_open,
-                        if self.prefs_motion {
-                            Surface::Dialog
-                        } else {
-                            Surface::Instant
-                        },
-                        row()
-                            .id("preferences-dialog")
-                            .debug_selector(|| "preferences-dialog".into())
-                            .size_full()
-                            .bg(rgb(colors.background))
-                            .border_1()
-                            .border_color(rgb(colors.border))
-                            .rounded(px(colors.corner(12.)))
-                            .when(!colors.is_opencode(), |s| s.shadow_xl())
-                            .overflow_hidden()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(self.prefs_sidebar(searching, cx))
-                            .child(main),
-                    )),
+                col()
+                    .id("preferences-dialog")
+                    .debug_selector(|| "preferences-dialog".into())
+                    .size_full()
+                    .bg(rgb(colors.background))
+                    .child(top_bar)
+                    .child(body),
             )
             .when(self.prefs_exiting, |s| {
                 s.child(
@@ -3748,7 +3871,7 @@ impl Workspace {
                 } else {
                     Surface::Instant
                 },
-                scrim,
+                full_page,
             ))
             .into_any_element()
     }

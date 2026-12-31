@@ -36,6 +36,7 @@ mod store;
 mod sys_limits;
 mod theme;
 mod trace_learning;
+mod ui_lint;
 mod voice;
 mod workspace;
 mod worktree_tool;

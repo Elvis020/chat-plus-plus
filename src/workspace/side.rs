@@ -1343,18 +1343,20 @@ fn breakdown_bar(colors: Palette, a: &ContextAudit, height: f32, id_prefix: &'st
 fn item(colors: Palette, lead: impl IntoElement, name: &str, note: impl IntoElement) -> Div {
     let (file, dir) = split_path(name);
     row()
+        .w_full()
+        .min_w_0()
         .h(px(28.))
         .mx_2()
         .px_2()
         .gap_2()
         .rounded(px(colors.corner(7.)))
-        .child(lead)
+        .child(div().flex_shrink_0().child(lead))
         .child(
             line_with_detail(file.to_string(), (!dir.is_empty()).then(|| (dir.to_string().into(), rgb(colors.quiet).into())), 18.)
                 .flex_1()
                 .min_w_0(),
         )
-        .child(note)
+        .child(div().flex_shrink_0().child(note))
 }
 
 fn companion_status_pill(
@@ -1675,8 +1677,8 @@ impl Workspace {
 
         let mut companion_rows = col();
         for (i, root) in roots.iter().enumerate().skip(1) {
-            let cached = crate::companion::cached_status_nonblocking(root);
-            if cached.is_none() {
+            let (cached, needs_refresh) = crate::companion::cached_status_for_ui(root);
+            if needs_refresh {
                 self.warm_companion_repo(root.clone(), cx);
             }
             let (name, stack, state) = match cached {
@@ -1919,11 +1921,23 @@ impl Workspace {
             thread.context_audit(agent_name, found, skills, self.ztk_active_for(thread.agent));
         let token_cap = self.settings.effective_auto_handoff_tokens();
         let handoff_limit = thread.context_handoff_limit(token_cap).map(|(_, _, lim)| lim);
-        let (used, window) = {
+        let inst_t = audit.instructions_tokens;
+        let skills_t = audit.skills_total_tokens();
+        let tools_t = audit.tool_output_tokens();
+        let chat_t = audit.conversation_tokens;
+        let sys_t = audit.system_residual_tokens;
+        let seg_sum = inst_t + skills_t + tools_t + chat_t + sys_t;
+        let (used, window, estimated) = {
             let (u, w) = thread.usage.unwrap_or((0, 0));
             let u = if audit.used_tokens > 0 { audit.used_tokens } else { u };
             let w = if audit.window_size > 0 { audit.window_size } else { w };
-            (u, w)
+            if w > 0 {
+                (u, w, false)
+            } else if let Some(inferred) = thread.inferred_context_window() {
+                (if u > 0 { u } else { seg_sum }, inferred, true)
+            } else {
+                (u, w, false)
+            }
         };
         let pct = if window > 0 {
             (used as f64 / window as f64 * 100.0).clamp(0.0, 100.0)
@@ -1931,7 +1945,8 @@ impl Workspace {
             0.0
         };
         let summary_text = if window > 0 {
-            format!("{} / {} · {:.0}%", compact_tokens(used), compact_tokens(window), pct)
+            let prefix = if estimated { "~" } else { "" };
+            format!("{prefix}{} / {} · {:.0}%", compact_tokens(used), compact_tokens(window), pct)
         } else {
             "no context snapshot".to_string()
         };
@@ -1939,12 +1954,6 @@ impl Workspace {
             .filter(|&lim| window > 0 && lim < window)
             .map(|lim| format!("handoff {}", compact_tokens(lim)));
 
-        let inst_t = audit.instructions_tokens;
-        let skills_t = audit.skills_total_tokens();
-        let tools_t = audit.tool_output_tokens();
-        let chat_t = audit.conversation_tokens;
-        let sys_t = audit.system_residual_tokens;
-        let seg_sum = inst_t + skills_t + tools_t + chat_t + sys_t;
         let denom = if window > 0 {
             window.max(seg_sum).max(1)
         } else {
@@ -1966,13 +1975,14 @@ impl Workspace {
             .map(|lim| (lim as f64 / denom).clamp(0.0, 1.0) as f32);
 
         let left_row = (window > 0).then(|| {
+            let prefix = if estimated { "~" } else { "" };
             row()
                 .w_full()
                 .items_center()
                 .justify_between()
                 .text_size(px(crate::theme::scaled_ui(11.)))
                 .text_color(rgb(colors.muted))
-                .child(format!("{} left", tokens(window.saturating_sub(used))))
+                .child(format!("{prefix}{} left", tokens(window.saturating_sub(used))))
                 .when_some(thread.cost.as_ref(), |s, (amount, currency)| {
                     s.child(money(*amount, currency))
                 })
@@ -2049,15 +2059,19 @@ impl Workspace {
             .child(
                 row()
                     .w_full()
+                    .min_w_0()
                     .items_baseline()
                     .justify_between()
                     .gap(px(6.))
                     .child(
                         row()
+                            .flex_1()
+                            .min_w_0()
                             .gap(px(6.))
                             .items_baseline()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_family(crate::theme::mono())
                                     .text_size(px(crate::theme::scaled_ui(9.)))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -2066,6 +2080,8 @@ impl Workspace {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(crate::theme::mono())
                                     .text_size(px(crate::theme::scaled_ui(9.5)))
                                     .text_color(rgb(colors.text))
@@ -2075,6 +2091,7 @@ impl Workspace {
                     .when_some(limit_label, |r, text| {
                         r.child(
                             div()
+                                .flex_shrink_0()
                                 .font_family(crate::theme::mono())
                                 .text_size(px(crate::theme::scaled_ui(8.5)))
                                 .text_color(rgb(colors.red))
@@ -2123,6 +2140,7 @@ impl Workspace {
             .child(
                 div()
                     .id("purge-dead-context")
+                    .flex_shrink_0()
                     .px(px(8.))
                     .py(px(3.))
                     .rounded(px(colors.corner(5.)))
@@ -2644,6 +2662,7 @@ impl Workspace {
             .child(
                 div()
                     .id("purge-dead-context")
+                    .flex_shrink_0()
                     .px(px(8.))
                     .py(px(3.))
                     .rounded(px(colors.corner(5.)))
@@ -2850,12 +2869,15 @@ impl Workspace {
                     .gap(px(2.))
                     .child(
                         row()
+                            .w_full()
+                            .min_w_0()
                             .justify_between()
                             .items_baseline()
                             .gap(px(6.))
-                            .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Token Depletion"))
+                            .child(div().min_w_0().truncate().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Token Depletion"))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_family(crate::theme::mono())
                                     .text_size(px(crate::theme::scaled_ui(10.5)))
                                     .text_color(rgb(if highlight_compact { colors.blue } else { colors.muted }))
@@ -4509,7 +4531,7 @@ impl Workspace {
                         .overflow_y_scroll()
                         .overflow_x_hidden()
                         .track_scroll(&self.side_scroll)
-                        .child(page),
+                        .child(page.w_full().min_w_0()),
                 )
                 .slim_vertical_scrollbar(&self.side_scroll)
                 .into_any_element()
@@ -4522,13 +4544,14 @@ impl Workspace {
         );
         col()
             .size_full()
+            .min_w_0()
             .bg(colors.shell_bg())
             .border_l_1()
             .border_color(rgb(colors.border))
             .overflow_hidden()
             .child(strip)
             .when(finding, |s| s.child(self.file_find_box(colors, cx)))
-            .child(col().flex_1().min_h_0().child(animated_body))
+            .child(col().w_full().min_w_0().flex_1().min_h_0().child(animated_body))
             .into_any_element()
     }
 }

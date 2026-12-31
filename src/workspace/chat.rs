@@ -844,10 +844,16 @@ impl Workspace {
                         .children(pictures.into_iter().enumerate().map(|(idx, path)| {
                             let badge = format!("Image {}", idx + 1);
                             let preview_label = SharedString::from(badge.clone());
-                            let tip = format!("{badge} · Click to view");
+                            let tip = format!("{badge} · Click to view · Right-click to copy");
                             let open_path = path.clone();
+                            let copy_path = path.clone();
+                            let right_copy_path = path.clone();
+                            let img_group = SharedString::from(format!(
+                                "user-img-group-{thread}-{block}-{idx}"
+                            ));
                             div()
                                 .id(("user-msg-image", thread * 10_000 + block * 100 + idx))
+                                .group(img_group.clone())
                                 .relative()
                                 .size(px(56.))
                                 .flex_shrink_0()
@@ -859,6 +865,13 @@ impl Workspace {
                                 .cursor_pointer()
                                 .hover(|s| s.border_color(rgb(colors.text)))
                                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |s, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        s.copy_image_to_clipboard(&right_copy_path, ev.position, cx);
+                                    }),
+                                )
                                 .child(img(path).size_full().object_fit(ObjectFit::Cover))
                                 .child(
                                     div()
@@ -869,10 +882,34 @@ impl Workspace {
                                         .py(px(1.))
                                         .rounded(px(4.))
                                         .bg(Hsla::from(rgb(colors.background)).opacity(0.86))
-                                        .text_size(px(10.))
+                                        .text_size(px(crate::theme::scaled_ui(10.)))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(colors.text))
                                         .child(badge),
+                                )
+                                .child(
+                                    row()
+                                        .id(("copy-user-msg-image", thread * 10_000 + block * 100 + idx))
+                                        .absolute()
+                                        .top(px(3.))
+                                        .right(px(3.))
+                                        .size(px(18.))
+                                        .justify_center()
+                                        .rounded_full()
+                                        .bg(Hsla::from(rgb(colors.background)).opacity(0.86))
+                                        .border_1()
+                                        .border_color(rgb(colors.border))
+                                        .text_color(rgb(colors.muted))
+                                        .opacity(0.86)
+                                        .group_hover(img_group, |s| s.opacity(1.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(colors.panel)).text_color(rgb(colors.text)))
+                                        .tooltip(|w, cx| Tooltip::new("Copy image").build(w, cx))
+                                        .child(icon(IconName::Copy).size(px(10.)))
+                                        .on_click(cx.listener(move |s, ev: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            s.copy_image_to_clipboard(&copy_path, ev.position(), cx);
+                                        })),
                                 )
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.preview_image = Some((open_path.clone(), preview_label.clone()));
@@ -1206,10 +1243,23 @@ impl Workspace {
             })
     }
 
+    pub(super) fn copy_image_to_clipboard(
+        &mut self,
+        path: &Path,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        match crate::pasteboard::copy_image(path, cx) {
+            Ok(()) => self.notice("Image copied", at, cx),
+            Err(why) => self.notice(why, at, cx),
+        }
+    }
+
     pub(super) fn image_lightbox_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (path, _label_text) = self.preview_image.as_ref()?;
         let colors = palette(cx);
         let img_path = path.clone();
+        let copy_path = path.clone();
 
         Some(
             div()
@@ -1230,6 +1280,7 @@ impl Workspace {
                 .child(
                     div()
                         .id("image-lightbox-card")
+                        .relative()
                         .max_w(relative(0.86))
                         .max_h(relative(0.84))
                         .flex()
@@ -1242,9 +1293,36 @@ impl Workspace {
                             img(img_path)
                                 .max_w_full()
                                 .max_h_full()
-                                .rounded(px(10.))
+                                .rounded(px(colors.corner(10.)))
                                 .shadow_xl()
                                 .object_fit(ObjectFit::ScaleDown),
+                        )
+                        .child(
+                            row()
+                                .id("image-lightbox-copy")
+                                .absolute()
+                                .top(px(10.))
+                                .right(px(10.))
+                                .h(px(28.))
+                                .px(px(10.))
+                                .gap(px(6.))
+                                .items_center()
+                                .rounded(px(colors.corner(7.)))
+                                .bg(Hsla::from(rgb(colors.panel)).opacity(0.9))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .text_size(px(crate::theme::scaled_ui(12.)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.hover)))
+                                .active(|s| s.opacity(0.85))
+                                .child(icon(IconName::Copy).size(px(12.)))
+                                .child("Copy image")
+                                .on_click(cx.listener(move |s, ev: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    s.copy_image_to_clipboard(&copy_path, ev.position(), cx);
+                                })),
                         ),
                 )
                 .into_any_element(),
@@ -1540,13 +1618,89 @@ impl Workspace {
                     return div().into_any_element();
                 };
                 let content = match block {
-                    Block::User(message) => self
-                        .user_block(colors, thread, index, message, now, &on_link, cx)
-                        .into_any_element(),
+                    Block::User(message) => {
+                        let block_view = self.user_block(colors, thread, index, message, now, &on_link, cx);
+                        const FLIGHT_DURATION: Duration = Duration::from_millis(380);
+                        let flight_handoff = {
+                            let mut slot = self.prompt_flight.borrow_mut();
+                            if let Some(flight) = slot.as_mut()
+                                && flight.thread_id == thread.id
+                                && (flight.block_index == Some(index)
+                                    || (flight.block_index.is_none()
+                                        && index + 1 == thread.blocks.len()))
+                            {
+                                flight.block_index = Some(index);
+                                self.last_flown_block.set(Some((thread.id, index)));
+                                let now_inst = Instant::now();
+                                let elapsed = now_inst.saturating_duration_since(flight.started_at);
+                                if elapsed >= FLIGHT_DURATION {
+                                    // Real bubble becomes solid 1.0 immediately while the overlay
+                                    // dissolves cleanly on top (prevents any alpha cross-fade dip).
+                                    let landed = *flight.landed_at.get_or_insert(now_inst);
+                                    let still_fading = now_inst
+                                        .saturating_duration_since(landed)
+                                        < Duration::from_millis(70);
+                                    Some((1.0_f32, still_fading))
+                                } else {
+                                    Some((0.0_f32, true))
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((alpha, active)) = flight_handoff
+                            && !crate::motion::reduced()
+                        {
+                            let target_anchors = self.anchors.clone();
+                            if active {
+                                window.request_animation_frame();
+                            }
+                            div()
+                                .relative()
+                                .w_full()
+                                .opacity(alpha)
+                                .child(block_view)
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            target_anchors
+                                                .borrow_mut()
+                                                .insert("launched-user-bounds", bounds);
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .into_any_element()
+                        } else {
+                            let already_flew =
+                                self.last_flown_block.get() == Some((thread.id, index));
+                            let freshly_created = !already_flew
+                                && message
+                                    .at
+                                    .is_some_and(|at| crate::model::now_ms().saturating_sub(at) < 2_500);
+                            if freshly_created
+                                && self.prompt_flight.borrow().is_none()
+                                && !crate::motion::reduced()
+                            {
+                                crate::motion::stagger_in(
+                                    SharedString::from(format!("user-launch-{}-{index}", thread.id)),
+                                    Duration::ZERO,
+                                    Duration::from_millis(280),
+                                    point(px(0.), px(6.)),
+                                    block_view,
+                                )
+                                .into_any_element()
+                            } else {
+                                block_view.into_any_element()
+                            }
+                        }
+                    }
                     Block::TurnEnded { at, worked_ms } => {
                         let turn_metrics =
                             turn_record_for_end(thread, *at).and_then(turn_metrics_label);
-                        if let Some(footer) = footer {
+                        let ended_el: AnyElement = if let Some(footer) = footer {
                             self.assistant_footer(
                                 colors,
                                 thread.id,
@@ -1585,6 +1739,19 @@ impl Workspace {
                                     )
                                 })
                                 .into_any_element()
+                        };
+                        let just_ended = crate::model::now_ms().saturating_sub(*at) < 2_500;
+                        if just_ended && !crate::motion::reduced() {
+                            crate::motion::stagger_in(
+                                SharedString::from(format!("turn-ended-enter-{}-{index}", thread.id)),
+                                Duration::from_millis(80),
+                                Duration::from_millis(280),
+                                point(px(0.), px(4.)),
+                                ended_el,
+                            )
+                            .into_any_element()
+                        } else {
+                            ended_el
                         }
                     }
                     Block::Text(text) => {
@@ -1605,6 +1772,7 @@ impl Workspace {
                                     Some((self.selection.clone(), index)),
                                     Some(on_link.clone()),
                                     frame.fade,
+                                    frame.caret_opacity,
                                 );
                                 if super::reveal::drew(&id, words, reveal_at) {
                                     window.request_animation_frame();
@@ -2001,6 +2169,36 @@ impl Workspace {
                         .into_any_element()
                 }
             };
+            let pill = if crate::motion::reduced() {
+                pill
+            } else {
+                use gpui::{Animation, AnimationExt};
+                let delay_ms = (idx as u64).saturating_mul(90);
+                let total_ms = 350 + delay_ms;
+                let delay_frac = delay_ms as f32 / total_ms as f32;
+                let anim_key = thread
+                    .id
+                    .wrapping_mul(100_003)
+                    .wrapping_add(thread.blocks.len().wrapping_mul(31))
+                    .wrapping_add(idx);
+                div()
+                    .relative()
+                    .child(pill)
+                    .with_animation(
+                        ("next-step-fade-up", anim_key),
+                        Animation::new(Duration::from_millis(total_ms)),
+                        move |el, delta| {
+                            let local = if delta <= delay_frac {
+                                0.0
+                            } else {
+                                ((delta - delay_frac) / (1.0 - delay_frac)).clamp(0.0, 1.0)
+                            };
+                            let eased = crate::motion::ease_out_snappy(local);
+                            el.opacity(eased).top(px(8.0 * (1.0 - eased)))
+                        },
+                    )
+                    .into_any_element()
+            };
             left_group = left_group.child(pill);
         }
 
@@ -2080,13 +2278,17 @@ impl Workspace {
 
         let mut container = col().w_full().gap(px(6.));
 
-        if has_plan {
-            container = container.child(Self::plan_checklist(
+        if has_plan && self.chat_plan_open {
+            container = container.child(self.plan_checklist(
                 colors,
                 thread.id,
+                (thread.id, usize::MAX),
                 "chat-plan-step",
                 &thread.plan,
                 busy,
+                thread.awaiting_user(),
+                thread.active_turn_worked_ms(),
+                cx,
             ));
         }
 
@@ -2231,10 +2433,7 @@ impl Workspace {
             }
         };
 
-        let has_live_transcript_activity = self.settings.activity != ActivityMode::Hidden
-            && turn_blocks.iter().any(is_activity);
-
-        if has_live_transcript_activity {
+        if has_live_transcript_activity(self.settings.activity, thread.state, turn_blocks) {
             // The live activity row in the transcript renders the plan checklist
             // directly above its status header, so don't duplicate it here.
             return None;
@@ -2523,45 +2722,85 @@ impl Workspace {
                 .into_any_element()
         })
         .size_full();
+        let empty_mark = || {
+            col()
+                .relative()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(super::retro_mac::RetroMac::new(colors, self.composer.read(cx).value()))
+                .child(
+                    col()
+                        .mt_4()
+                        .gap_1()
+                        .items_center()
+                        .text_size(px(crate::theme::scaled_ui(12.)))
+                        .text_color(rgb(colors.muted))
+                        .child(format!(
+                            "{} · {}",
+                            self.current_project().name,
+                            self.agent_name(thread)
+                        ))
+                        .child(
+                            row()
+                                .gap_2()
+                                .text_size(px(crate::theme::scaled_ui(11.)))
+                                .text_color(rgb(colors.quiet))
+                                .child("@ to mention files")
+                                .child("·")
+                                .child("/ for commands")
+                                .child("·")
+                                .child("⌃` for terminal"),
+                        ),
+                )
+        };
+        let empty_dissolve = if !(thread.blocks.is_empty() && thread.problem.is_none())
+            && !crate::motion::reduced()
+        {
+            let started = {
+                let mut slot = self.empty_dissolve.borrow_mut();
+                match *slot {
+                    Some((tid, None)) if tid == thread.id => {
+                        let now = Instant::now();
+                        *slot = Some((tid, Some(now)));
+                        Some((tid, now))
+                    }
+                    Some((tid, Some(started_at)))
+                        if tid == thread.id
+                            && started_at.elapsed() < Duration::from_millis(320) =>
+                    {
+                        Some((tid, started_at))
+                    }
+                    Some((tid, Some(_))) if tid == thread.id => {
+                        *slot = None;
+                        None
+                    }
+                    _ => None,
+                }
+            };
+            started.map(|(tid, started_at)| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(crate::motion::dissolve_out(
+                        SharedString::from(format!("empty-dissolve-{tid}")),
+                        started_at,
+                        Duration::from_millis(320),
+                        point(px(0.), px(-28.)),
+                        empty_mark(),
+                    ))
+            })
+        } else {
+            None
+        };
         let transcript = if thread.blocks.is_empty() && thread.problem.is_none() {
             div()
                 .relative()
                 .flex_1()
                 .size_full()
                 .child(super::ink_field::InkField::new(colors))
-                .child(
-                    col()
-                        .relative()
-                        .size_full()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .child(super::retro_mac::RetroMac::new(colors, self.composer.read(cx).value()))
-                        .child(
-                            col()
-                                .mt_4()
-                                .gap_1()
-                                .items_center()
-                                .text_size(px(crate::theme::scaled_ui(12.)))
-                                .text_color(rgb(colors.muted))
-                                .child(format!(
-                                    "{} · {}",
-                                    self.current_project().name,
-                                    self.agent_name(thread)
-                                ))
-                                .child(
-                                    row()
-                                        .gap_2()
-                                        .text_size(px(crate::theme::scaled_ui(11.)))
-                                        .text_color(rgb(colors.quiet))
-                                        .child("@ to mention files")
-                                        .child("·")
-                                        .child("/ for commands")
-                                        .child("·")
-                                        .child("⌃` for terminal"),
-                                ),
-                        ),
-                )
+                .child(empty_mark())
                 .into_any_element()
         } else {
             let transcript = div()
@@ -2787,6 +3026,95 @@ impl Workspace {
                     linear_color_stop(bottom_tint.opacity(fade_alpha), 1.),
                 ))
         });
+        let flight_overlay = if !crate::motion::reduced() {
+            const FLIGHT_DURATION: Duration = Duration::from_millis(380);
+            let now_inst = Instant::now();
+            let active_flight = {
+                let mut slot = self.prompt_flight.borrow_mut();
+                match slot.as_ref() {
+                    Some(flight) if flight.thread_id == thread.id => {
+                        let elapsed = now_inst.saturating_duration_since(flight.started_at);
+                        let landed_elapsed = flight
+                            .landed_at
+                            .map(|at| now_inst.saturating_duration_since(at));
+                        let (_, _, active) = crate::motion::prompt_flight_sample(
+                            elapsed,
+                            FLIGHT_DURATION,
+                            landed_elapsed,
+                            false,
+                        );
+                        if active {
+                            Some(flight.clone())
+                        } else {
+                            *slot = None;
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            active_flight.map(|flight| {
+                let anchors = self.anchors.borrow();
+                let root_bounds = anchors.get("chat-root").copied();
+                let composer_bounds = anchors.get("composer-box").copied();
+                let target_bounds = anchors.get("launched-user-bounds").copied();
+                let root_top = root_bounds.map_or(px(0.), |b| b.top());
+                let from_y = composer_bounds
+                    .map(|b| (b.top() - root_top + px(10.)).max(px(12.)))
+                    .unwrap_or_else(|| {
+                        root_bounds
+                            .map(|b| (b.size.height - px(120.)).max(px(12.)))
+                            .unwrap_or(px(360.))
+                    });
+                let to_y = if let Some(target) = target_bounds {
+                    (target.top() - root_top).max(px(12.))
+                } else if flight.was_empty {
+                    px(12.)
+                } else {
+                    (from_y - px(96.)).max(px(12.))
+                };
+                let preview: String = flight
+                    .text
+                    .lines()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let bubble = div()
+                    .w_full()
+                    .pl(px(left_padding))
+                    .pr_5()
+                    .child(
+                        col()
+                            .w_full()
+                            .max_w(px(COLUMN))
+                            .mx_auto()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(colors.corner(8.)))
+                            .bg(Hsla::from(rgb(colors.panel)).opacity(0.65))
+                            .text_size(px(crate::theme::scaled_ui(13.5)))
+                            .line_height(px(20.))
+                            .text_color(rgb(colors.text))
+                            .child(preview),
+                    );
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .child(crate::motion::prompt_flight(
+                        flight.started_at,
+                        FLIGHT_DURATION,
+                        flight.landed_at,
+                        from_y,
+                        to_y,
+                        bubble,
+                    ))
+            })
+        } else {
+            None
+        };
+        let chat_root_anchors = self.anchors.clone();
         col()
             .id(CHAT_DROP)
             .group(CHAT_DROP)
@@ -2796,7 +3124,17 @@ impl Workspace {
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
                 s.insert_dropped_paths(paths.paths(), window, cx);
             }))
-            .child(div().relative().flex_1().min_h_0().child(transcript).children(top_scroll_fade).children(bottom_composer_blur).children(prompt_rail).children(scroll_to_latest).children(find_bar).when_some(selection_ends, |s, (start, end)| {
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        chat_root_anchors.borrow_mut().insert("chat-root", bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(div().relative().flex_1().min_h_0().child(transcript).children(empty_dissolve).children(top_scroll_fade).children(bottom_composer_blur).children(prompt_rail).children(scroll_to_latest).children(find_bar).when_some(selection_ends, |s, (start, end)| {
                 // Below the selection's last line; above its first when the end is
                 // scrolled away; in the transcript's corner when both are.
                 let view = self.transcript.bounds();
@@ -2820,6 +3158,7 @@ impl Workspace {
             .when_some(self.chat_plan_card(colors, thread, cx), |c, card| c.child(card))
             .when_some(self.next_steps_bar(colors, thread, cx), |c, bar| c.child(bar))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
+            .children(flight_overlay)
             .when(self.shooting_stars_on(), |c| {
                 c.child(super::stars::ShootingStarsField::new(colors))
             })
@@ -2851,6 +3190,20 @@ struct LiveFileTransition {
     status: Status,
     adds: usize,
     dels: usize,
+}
+
+fn has_live_transcript_activity(
+    mode: ActivityMode,
+    state: ThreadState,
+    turn_blocks: &[Block],
+) -> bool {
+    mode != ActivityMode::Hidden
+        && state == ThreadState::Running
+        && turn_blocks
+            .iter()
+            .rev()
+            .find(|block| !is_suppressed_permission(block))
+            .is_some_and(is_activity)
 }
 
 fn active_turn_blocks(thread: &Thread) -> &[Block] {
@@ -3051,6 +3404,45 @@ mod tests {
         // Pending approval takes priority over everything once ready.
         let (focus, _) = super::live_turn_focus(true, true, &[done_tool], &plan, |t, _| t.to_string());
         assert_eq!(focus, "Waiting for your approval…");
+    }
+
+    #[test]
+    fn live_indicator_stays_visible_when_text_follows_an_earlier_tool() {
+        use crate::workspace::{ActivityMode, ThreadState};
+
+        let done_tool = Block::Tool(ToolCall {
+            id: "1".into(),
+            title: "Edit RequestCurrencyPicker.tsx".into(),
+            kind: Kind::Edit,
+            status: Status::Done,
+            output: String::new(),
+            diffs: Vec::new(),
+            locations: Vec::new(),
+            subagent: None,
+        });
+        let text = Block::Text("Running pre-commit checks now.".into());
+
+        // Trailing activity IS rendered live in the transcript -> hide composer duplicate.
+        assert!(super::has_live_transcript_activity(
+            ActivityMode::Visible,
+            ThreadState::Running,
+            std::slice::from_ref(&done_tool),
+        ));
+
+        // Earlier tool followed by assistant text -> earlier tool folded, so composer
+        // live indicator MUST remain visible.
+        assert!(!super::has_live_transcript_activity(
+            ActivityMode::Visible,
+            ThreadState::Running,
+            &[done_tool.clone(), text.clone()],
+        ));
+
+        // Hidden activity mode always keeps the composer live indicator visible.
+        assert!(!super::has_live_transcript_activity(
+            ActivityMode::Hidden,
+            ThreadState::Running,
+            &[done_tool],
+        ));
     }
 
     #[test]

@@ -2,15 +2,15 @@
 set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-source_app="$repo_root/build/Chat.app"
+source_app="$repo_root/build/Chat++.app"
 install_dir="${CHAT_INSTALL_DIR:-/Applications}"
-destination="$install_dir/Chat.app"
+destination="$install_dir/Chat++.app"
 
 usage() {
   cat <<USAGE
 Usage: $(basename "$0") [--choose-identity]
 
-Builds Chat.app, signs it and installs it to \$CHAT_INSTALL_DIR (default /Applications).
+Builds Chat++.app, signs it and installs it to \$CHAT_INSTALL_DIR (default /Applications).
 
   --choose-identity  List the code-signing identities in your keychain and pick
                      the one to sign with. The choice is saved to
@@ -95,7 +95,7 @@ if [ -d "$destination" ] && codesign --verify --deep --strict "$destination" 2>/
   installed_signature=$(codesign -dvvv "$destination" 2>&1)
   installed_identity=$(printf '%s\n' "$installed_signature" | sed -nE 's/^Authority=(Developer ID Application: .+|Apple Development: .+)$/\1/p' | head -n 1)
   if [ -z "$installed_identity" ] && ! printf '%s\n' "$installed_signature" | grep -q '^Signature=adhoc$'; then
-    printf 'Verified installed Chat.app uses an unrecognized signing identity; refusing to replace it with a different signature.\n' >&2
+    printf 'Verified installed Chat++.app uses an unrecognized signing identity; refusing to replace it with a different signature.\n' >&2
     exit 1
   fi
   if [ -n "$installed_identity" ] && [ -z "${CHAT_SIGN_IDENTITY:-}" ]; then

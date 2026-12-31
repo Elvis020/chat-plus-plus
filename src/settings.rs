@@ -872,6 +872,10 @@ pub struct Settings {
     /// mode the user last picked for it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_picks: BTreeMap<String, Vec<(String, String)>>,
+    /// Remembered reasoning effort per `(agent, model)` key (`"<agent>::<model>"`),
+    /// so switching models restores the right effort level for that specific model.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_effort: BTreeMap<String, String>,
     /// Route MCP servers through a single opt-in meta-tool proxy to save tool-schema tokens.
     #[serde(default)]
     pub mcp_proxy: bool,
@@ -884,6 +888,9 @@ pub struct Settings {
     /// Run zero-token post-edit verification checks automatically.
     #[serde(default = "default_true")]
     pub shadow_verifier: bool,
+    /// Strictness tier for Outtrue-inspired UI lint guardrails (`off`, `base`, `recommended`, `all`).
+    #[serde(default)]
+    pub ui_lint_tier: crate::ui_lint::UiLintTier,
     /// Clicking a next-step suggestion pill submits it immediately (off = fill composer only).
     #[serde(default = "default_true")]
     pub next_step_auto_submit: bool,
@@ -982,10 +989,12 @@ impl Default for Settings {
             project_disabled_skills: BTreeMap::new(),
             project_disabled_mcps: BTreeMap::new(),
             agent_picks: BTreeMap::new(),
+            model_effort: BTreeMap::new(),
             mcp_proxy: false,
             spill_firewall: true,
             surgical_preflight: true,
             shadow_verifier: true,
+            ui_lint_tier: crate::ui_lint::UiLintTier::default(),
             next_step_auto_submit: true,
             voice_engine: VoiceEngine::default(),
             voice_sound: VoiceSoundTheme::default(),

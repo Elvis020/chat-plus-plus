@@ -247,6 +247,39 @@ impl Workspace {
         true
     }
 
+    /// Copy (or cut) the latest attached image when the user presses ⌘C / ⌘X in
+    /// the composer with no text selected.
+    fn copy_composer_image(&mut self, remove: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some((path, _)) = self.preview_image.clone() {
+            self.copy_image_to_clipboard(&path, window.mouse_position(), cx);
+            return true;
+        }
+        let Some(path) = self.composer_images.last().map(|img| img.path.clone()) else {
+            return false;
+        };
+        let has_selection = self.composer.update(cx, |input, cx| {
+            input
+                .selected_text_range(false, window, cx)
+                .is_some_and(|selection| !selection.range.is_empty())
+        });
+        if has_selection {
+            return false;
+        }
+        let at = window.mouse_position();
+        match crate::pasteboard::copy_image(&path, cx) {
+            Ok(()) => {
+                if remove {
+                    self.composer_images.pop();
+                    self.notice("Image cut", at, cx);
+                } else {
+                    self.notice("Image copied", at, cx);
+                }
+            }
+            Err(why) => self.notice(why, at, cx),
+        }
+        true
+    }
+
     /// Put a snippet's chip at the composer's caret, on the chat tab.
     pub(super) fn insert_mention(&mut self, added: FileMention, window: &mut Window, cx: &mut Context<Self>) {
         self.activate_pending_draft(window, cx);
@@ -926,15 +959,17 @@ impl Workspace {
                 .children(self.composer_images.iter().enumerate().map(|(idx, item)| {
                     let badge = format!("Image {}", idx + 1);
                     let preview_label = SharedString::from(format!("{badge} · {}", item.label));
-                    let tip = format!("{badge} · {} · Click to view", item.label);
+                    let tip = format!("{badge} · {} · Click to view · Right-click to copy", item.label);
                     let open_path = item.path.clone();
+                    let copy_path = item.path.clone();
+                    let right_copy_path = item.path.clone();
                     div()
                         .id(("composer-image", idx))
                         .debug_selector(move || format!("composer-image-{idx}"))
                         .relative()
                         .size(px(56.))
                         .flex_shrink_0()
-                        .rounded(px(10.))
+                        .rounded(px(colors.corner(10.)))
                         .overflow_hidden()
                         .bg(rgb(colors.chrome))
                         .border_1()
@@ -942,6 +977,13 @@ impl Workspace {
                         .cursor_pointer()
                         .hover(|s| s.border_color(rgb(colors.text)).shadow_sm())
                         .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |s, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                s.copy_image_to_clipboard(&right_copy_path, ev.position, cx);
+                            }),
+                        )
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.preview_image = Some((open_path.clone(), preview_label.clone()));
                             cx.notify();
@@ -956,10 +998,33 @@ impl Workspace {
                                 .py(px(1.))
                                 .rounded(px(4.))
                                 .bg(Hsla::from(rgb(colors.background)).opacity(0.86))
-                                .text_size(px(10.))
+                                .text_size(px(crate::theme::scaled_ui(10.)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(colors.text))
                                 .child(badge),
+                        )
+                        .child(
+                            row()
+                                .id(("copy-composer-image", idx))
+                                .debug_selector(move || format!("copy-composer-image-{idx}"))
+                                .absolute()
+                                .top(px(3.))
+                                .left(px(3.))
+                                .size(px(18.))
+                                .justify_center()
+                                .rounded_full()
+                                .bg(Hsla::from(rgb(colors.background)).opacity(0.86))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .text_color(rgb(colors.muted))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.panel)).text_color(rgb(colors.text)))
+                                .tooltip(|w, cx| Tooltip::new("Copy image").build(w, cx))
+                                .child(icon(IconName::Copy).size(px(10.)))
+                                .on_click(cx.listener(move |s, ev: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    s.copy_image_to_clipboard(&copy_path, ev.position(), cx);
+                                })),
                         )
                         .child(
                             row()
@@ -976,6 +1041,7 @@ impl Workspace {
                                 .text_color(rgb(colors.muted))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(colors.panel)).text_color(rgb(colors.text)))
+                                .tooltip(|w, cx| Tooltip::new("Remove image").build(w, cx))
                                 .child(icon(IconName::Close).size(px(10.)))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     cx.stop_propagation();
@@ -1513,6 +1579,7 @@ impl Workspace {
         // Composer card centered beneath the transcript.
         let composer_anchors = self.anchors.clone();
         let composer = col()
+            .group("composer-drop")
             .debug_selector(|| "composer-card".into())
             .relative()
             .w_full()
@@ -1540,11 +1607,21 @@ impl Workspace {
                 }),
             )
             .group_drag_over::<ExternalPaths>(CHAT_DROP, move |s| {
-                s.bg(rgb(colors.blue_tint)).border_color(rgb(colors.blue))
+                s.border_color(rgb(colors.blue))
             })
             // Ahead of the input's own paste, which only knows text.
             .capture_action(cx.listener(|s, _: &gpui_component::input::Paste, window, cx| {
                 if s.paste_image(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|s, _: &gpui_component::input::Copy, window, cx| {
+                if s.copy_composer_image(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|s, _: &gpui_component::input::Cut, window, cx| {
+                if s.copy_composer_image(true, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -1664,6 +1741,22 @@ impl Workspace {
                     .into_any_element(),
             })
             .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(colors.corner(16.)))
+                    .group_drag_over::<ExternalPaths>(CHAT_DROP, move |s| {
+                        s.border_1()
+                            .border_color(Hsla::from(rgb(colors.blue)).opacity(0.65))
+                            .bg(Hsla::from(rgb(colors.blue)).opacity(if colors.dark { 0.10 } else { 0.06 }))
+                    })
+                    .group_drag_over::<ExternalPaths>("composer-drop", move |s| {
+                        s.border_2()
+                            .border_color(rgb(colors.blue))
+                            .bg(Hsla::from(rgb(colors.blue)).opacity(if colors.dark { 0.18 } else { 0.12 }))
+                    }),
+            )
+            .child(
                 canvas(
                     move |bounds, _, _| {
                         composer_anchors.borrow_mut().insert("composer-box", bounds);
@@ -1686,7 +1779,12 @@ impl Workspace {
             .w_full()
             .children(shelf)
             .children(queue)
-            .child(self.composer_motion.wrap(composer));
+            .child(crate::motion::launch_recoil(
+                self.composer_launch_at,
+                px(6.),
+                Duration::from_millis(280),
+                self.composer_motion.wrap(composer).into_any_element(),
+            ));
         div().w_full().px_5().pb_4().pt_2().child(shell)
     }
 }

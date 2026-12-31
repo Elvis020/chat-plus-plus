@@ -11,12 +11,12 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// Maximum actionable suggestion pills shown above the composer at once.
-const MAX_SUGGESTIONS: usize = 3;
+const MAX_SUGGESTIONS: usize = 4;
 /// Maximum agent-emitted semantic suggestions kept per turn.
-const MAX_AGENT_SUGGESTIONS: usize = 2;
+const MAX_AGENT_SUGGESTIONS: usize = 3;
 /// Marker prefix inside an HTML comment at the end of an assistant reply.
 const COMMENT_OPEN: &str = "<!--";
-const NEXT_PREFIX: &str = "next:";
+const NEXT_PREFIXES: &[&str] = &["next:", "next_steps:", "next-steps:"];
 const COMMENT_CLOSE: &str = "-->";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +53,21 @@ struct RawNextItem {
     prompt: String,
 }
 
+fn strip_next_prefix(s: &str) -> Option<&str> {
+    let lower = s.to_ascii_lowercase();
+    for prefix in NEXT_PREFIXES {
+        if lower.starts_with(prefix) {
+            return Some(&s[prefix.len()..]);
+        }
+    }
+    None
+}
+
+fn is_trailing_noise(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '.' | '`' | ';'))
+}
+
 /// Strip a trailing `<!-- next: [...] -->` comment from assistant prose so it
 /// never renders in markdown or copies to the clipboard. While `streaming` is
 /// true, also hides an incomplete trailing prefix of `<!-- next:` so raw markup
@@ -62,10 +77,10 @@ pub(crate) fn strip_next_steps_for_display(text: &str, streaming: bool) -> &str 
     if let Some(open_idx) = trimmed.rfind(COMMENT_OPEN) {
         let tail = &trimmed[open_idx + COMMENT_OPEN.len()..];
         let after_ws = tail.trim_start();
-        if let Some(rest) = after_ws.strip_prefix(NEXT_PREFIX) {
+        if let Some(rest) = strip_next_prefix(after_ws) {
             if let Some(close_rel) = rest.find(COMMENT_CLOSE) {
                 let after_close = &rest[close_rel + COMMENT_CLOSE.len()..];
-                if after_close.trim().is_empty() {
+                if is_trailing_noise(after_close) {
                     return trimmed[..open_idx].trim_end();
                 }
             } else if streaming {
@@ -89,28 +104,77 @@ pub(crate) fn strip_next_steps_for_display(text: &str, streaming: bool) -> &str 
 }
 
 fn is_prefix_of_next_tag(s: &str) -> bool {
-    !s.is_empty() && s.len() < NEXT_PREFIX.len() && NEXT_PREFIX.starts_with(s)
+    let lower = s.to_ascii_lowercase();
+    !lower.is_empty()
+        && NEXT_PREFIXES
+            .iter()
+            .any(|prefix| lower.len() < prefix.len() && prefix.starts_with(&lower))
+}
+
+/// Remove a stray trailing comma before `]` or `}` so minor LLM JSON glitches still parse.
+fn strip_trailing_json_commas(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], ']' | '}') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// Parse validated, non-generic `(label, prompt)` pairs from a trailing
-/// `<!-- next: [...] -->` comment in the final assistant text block.
+/// `<!-- next: [...] -->` comment in an assistant text block.
 pub(crate) fn parse_agent_next_steps(text: &str) -> Vec<(String, String)> {
     let trimmed = text.trim_end();
     let Some(open_idx) = trimmed.rfind(COMMENT_OPEN) else {
         return Vec::new();
     };
     let tail = &trimmed[open_idx + COMMENT_OPEN.len()..];
-    let Some(rest) = tail.trim_start().strip_prefix(NEXT_PREFIX) else {
+    let Some(rest) = strip_next_prefix(tail.trim_start()) else {
         return Vec::new();
     };
     let Some(close_rel) = rest.find(COMMENT_CLOSE) else {
         return Vec::new();
     };
-    if !rest[close_rel + COMMENT_CLOSE.len()..].trim().is_empty() {
+    if !is_trailing_noise(&rest[close_rel + COMMENT_CLOSE.len()..]) {
         return Vec::new();
     }
     let json_slice = rest[..close_rel].trim();
-    let Ok(items) = serde_json::from_str::<Vec<RawNextItem>>(json_slice) else {
+    let items = serde_json::from_str::<Vec<RawNextItem>>(json_slice)
+        .or_else(|_| serde_json::from_str::<Vec<RawNextItem>>(&strip_trailing_json_commas(json_slice)));
+    let Ok(items) = items else {
         return Vec::new();
     };
 
@@ -161,7 +225,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 fn is_low_signal(label: &str, prompt: &str) -> bool {
     let label_len = label.chars().count();
     let prompt_len = prompt.chars().count();
-    if !(3..=56).contains(&label_len) || !(8..=420).contains(&prompt_len) {
+    if !(3..=56).contains(&label_len) || !(4..=420).contains(&prompt_len) {
         return true;
     }
     let l = label.to_ascii_lowercase();
@@ -277,7 +341,140 @@ fn push_unique(out: &mut Vec<NextStep>, seen_labels: &mut HashSet<String>, step:
     }
 }
 
-/// Compute 0..=3 high-signal next-step pills for the completed turn on `thread`.
+fn is_test_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("test") || lower.contains("spec") || lower.contains("_e2e")
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Detect when the assistant ends a reply by offering a concrete next action
+/// (e.g. "Want me to patch window.rs?" or "Should I run the test suite?").
+fn infer_offer_suggestion(raw_text: &str) -> Option<(String, String)> {
+    let clean = strip_next_steps_for_display(raw_text, false).trim();
+    if clean.is_empty() {
+        return None;
+    }
+    const OFFER_PREFIXES: &[&str] = &[
+        "want me to ",
+        "would you like me to ",
+        "do you want me to ",
+        "should i ",
+        "shall i ",
+        "ready for me to ",
+        "let me know if you want me to ",
+        "let me know if you'd like me to ",
+        "let me know if you would like me to ",
+        "i can also ",
+    ];
+
+    let tail_lines: Vec<&str> = clean
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .take(4)
+        .collect();
+
+    for line in tail_lines {
+        let lower = line.to_ascii_lowercase();
+        for prefix in OFFER_PREFIXES {
+            let Some(pos) = lower.find(prefix) else {
+                continue;
+            };
+            let after = line[pos + prefix.len()..].trim();
+            // Stop at sentence end or clause separator.
+            let end = after
+                .find(['?', '.', '!', '\n'])
+                .unwrap_or(after.len());
+            let mut action = after[..end].trim().trim_matches('`').to_string();
+            for suffix in [" for you", " right now", " now", " as well", " too"] {
+                if action.to_ascii_lowercase().ends_with(suffix) {
+                    let keep = action.len().saturating_sub(suffix.len());
+                    action.truncate(keep);
+                    action = action.trim().to_string();
+                }
+            }
+            let action = collapse_ws(&action);
+            if action.chars().count() < 4 {
+                continue;
+            }
+            // Take up to 5 words for a crisp chip label.
+            let short: String = action
+                .split_whitespace()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let label = truncate_chars(&capitalize_first(&short), 38);
+            let prompt = format!("Yes, go ahead and {action}.");
+            if !is_low_signal(&label, &prompt) {
+                return Some((label, prompt));
+            }
+        }
+    }
+    None
+}
+
+fn has_commit_suggestion(steps: &[NextStep]) -> bool {
+    steps
+        .iter()
+        .any(|s| s.label.to_ascii_lowercase().contains("commit"))
+}
+
+fn has_test_suggestion(steps: &[NextStep]) -> bool {
+    steps.iter().any(|s| {
+        let l = s.label.to_ascii_lowercase();
+        l.contains("test") || l.contains("verify")
+    })
+}
+
+fn mentions_git_commit_block(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("git commit") && lower.contains("```")
+}
+
+fn prose_describes_fix_or_bug(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "root cause",
+        "bug",
+        "fails because",
+        "failing because",
+        "only registers",
+        "only reads",
+        "missing ",
+        "i can patch",
+        "i can fix",
+        "to fix this",
+        "fix it",
+        "broken",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn prose_describes_plan_or_design(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "implementation plan",
+        "proposed changes",
+        "approach:",
+        "next steps:",
+        "we can ",
+        "i recommend",
+        "recommended approach",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Compute 0..=4 high-signal next-step pills for the completed turn on `thread`.
 pub(super) fn compute_next_steps(
     thread: &Thread,
     shadow: Option<&ShadowVerifyResult>,
@@ -309,9 +506,19 @@ pub(super) fn compute_next_steps(
         }
     };
 
+    let mut inspected_files: Vec<String> = Vec::new();
+    let mut inspected_seen: HashSet<String> = HashSet::new();
+    let mut push_inspected = |path: &Path| {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if is_code_file(name) && inspected_seen.insert(name.to_string()) {
+                inspected_files.push(name.to_string());
+            }
+        }
+    };
+
     let mut ran_verification = false;
     let mut failed_tool: Option<String> = None;
-    let mut last_text: Option<&str> = None;
+    let mut turn_texts: Vec<&str> = Vec::new();
 
     for block in turn_blocks {
         match block {
@@ -324,6 +531,11 @@ pub(super) fn compute_next_steps(
                         push_edited(loc);
                     }
                 }
+                if matches!(tool.kind, Kind::Read | Kind::Search) {
+                    for loc in &tool.locations {
+                        push_inspected(loc);
+                    }
+                }
                 if tool.kind == Kind::Execute && is_verification_command(&tool.title) {
                     ran_verification = true;
                 }
@@ -331,12 +543,24 @@ pub(super) fn compute_next_steps(
                     failed_tool = Some(compact_tool_name(&tool.title));
                 }
             }
+            Block::Shell(shell) => {
+                if !shell.running {
+                    if is_verification_command(&shell.command) && shell.exit_code == Some(0) {
+                        ran_verification = true;
+                    }
+                    if shell.exit_code.is_some_and(|code| code != 0) {
+                        failed_tool = Some(compact_tool_name(&shell.command));
+                    }
+                }
+            }
             Block::Text(text) if !text.trim().is_empty() => {
-                last_text = Some(text.as_str());
+                turn_texts.push(text.as_str());
             }
             _ => {}
         }
     }
+
+    let last_text = turn_texts.last().copied();
 
     if let Some(summary) = thread
         .turn_diffs
@@ -404,7 +628,7 @@ pub(super) fn compute_next_steps(
         );
     }
 
-    // 3. Recovery chip when a tool call failed in the last turn (and shadow didn't already capture it).
+    // 3. Recovery chip when a tool call or inline shell command failed in the last turn.
     if !shadow_failed && let Some(cmd) = failed_tool {
         push_unique(
             &mut steps,
@@ -422,8 +646,14 @@ pub(super) fn compute_next_steps(
 
     // 4. Layer 2: concrete semantic suggestions emitted by the active agent.
     let mut has_verify_suggestion = shadow_failed;
-    if let Some(text) = last_text {
-        for (label, prompt) in parse_agent_next_steps(text) {
+    let mut agent_emitted_any = false;
+    for text in turn_texts.iter().rev() {
+        let parsed = parse_agent_next_steps(text);
+        if parsed.is_empty() {
+            continue;
+        }
+        agent_emitted_any = true;
+        for (label, prompt) in parsed {
             let asks_to_test =
                 is_verification_command(&label) && !label.to_ascii_lowercase().contains("add");
             if asks_to_test && (ran_verification || shadow_passed) {
@@ -443,9 +673,29 @@ pub(super) fn compute_next_steps(
                 },
             );
         }
+        break;
     }
 
-    // 5. Untested code edits: offer a targeted verification prompt when nothing verified the turn.
+    // 5. Fallback confirmation pill when the assistant offered a concrete action in prose.
+    let mut inferred_offer = false;
+    if !agent_emitted_any
+        && let Some(text) = last_text
+        && let Some((label, prompt)) = infer_offer_suggestion(text)
+    {
+        inferred_offer = true;
+        push_unique(
+            &mut steps,
+            &mut seen_labels,
+            NextStep {
+                tooltip: prompt.clone(),
+                label,
+                action: NextStepAction::Prompt(prompt),
+                tone: NextStepTone::Prompt,
+            },
+        );
+    }
+
+    // 6. Untested code edits: offer a targeted verification prompt when nothing verified the turn.
     let code_edits: Vec<&String> = edited_files.iter().filter(|f| is_code_file(f)).collect();
     if !code_edits.is_empty() && !ran_verification && !shadow_passed && !has_verify_suggestion {
         let (label, prompt) = if code_edits.len() == 1 {
@@ -478,7 +728,99 @@ pub(super) fn compute_next_steps(
         );
     }
 
-    // 6. Local 0-token app actions (only when room remains).
+    // 7. Verified code edits: offer adding tests (when none were edited) and committing.
+    if !code_edits.is_empty() && (ran_verification || shadow_passed) && !shadow_failed {
+        if !edited_files.iter().any(|f| is_test_file(f)) && !has_test_suggestion(&steps) {
+            let sample = code_edits
+                .iter()
+                .take(3)
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let prompt = format!("Add focused unit tests covering the changes in {sample}.");
+            push_unique(
+                &mut steps,
+                &mut seen_labels,
+                NextStep {
+                    label: "Add tests".to_string(),
+                    tooltip: prompt.clone(),
+                    action: NextStepAction::Prompt(prompt),
+                    tone: NextStepTone::Prompt,
+                },
+            );
+        }
+        if has_project_root && !has_commit_suggestion(&steps) {
+            let prompt = "Stage and commit these changes with a concise commit message.".to_string();
+            push_unique(
+                &mut steps,
+                &mut seen_labels,
+                NextStep {
+                    label: "Commit changes".to_string(),
+                    tooltip: prompt.clone(),
+                    action: NextStepAction::Prompt(prompt),
+                    tone: NextStepTone::Prompt,
+                },
+            );
+        }
+    } else if has_project_root
+        && !shadow_failed
+        && !has_commit_suggestion(&steps)
+        && last_text.is_some_and(mentions_git_commit_block)
+    {
+        let prompt = "Stage and commit these changes with a concise commit message.".to_string();
+        push_unique(
+            &mut steps,
+            &mut seen_labels,
+            NextStep {
+                label: "Commit changes".to_string(),
+                tooltip: prompt.clone(),
+                action: NextStepAction::Prompt(prompt),
+                tone: NextStepTone::Prompt,
+            },
+        );
+    }
+
+    // 8. Read-only diagnosis / planning turns: offer to implement what was just analyzed.
+    if edited_files.is_empty()
+        && !inspected_files.is_empty()
+        && !agent_emitted_any
+        && !inferred_offer
+        && let Some(text) = last_text
+    {
+        let sample = inspected_files
+            .iter()
+            .take(3)
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if prose_describes_fix_or_bug(text) {
+            let prompt = format!("Go ahead and implement the fix in {sample}.");
+            push_unique(
+                &mut steps,
+                &mut seen_labels,
+                NextStep {
+                    label: "Implement fix".to_string(),
+                    tooltip: prompt.clone(),
+                    action: NextStepAction::Prompt(prompt),
+                    tone: NextStepTone::Prompt,
+                },
+            );
+        } else if prose_describes_plan_or_design(text) {
+            let prompt = format!("Go ahead and implement this plan in {sample}.");
+            push_unique(
+                &mut steps,
+                &mut seen_labels,
+                NextStep {
+                    label: "Implement this".to_string(),
+                    tooltip: prompt.clone(),
+                    action: NextStepAction::Prompt(prompt),
+                    tone: NextStepTone::Prompt,
+                },
+            );
+        }
+    }
+
+    // 9. Local 0-token app actions (only when room remains).
     if has_project_root && !edited_files.is_empty() && !shadow_failed {
         push_unique(
             &mut steps,
@@ -640,5 +982,97 @@ mod tests {
                 .starts_with("Continue: Wire into preferences")
         );
         assert_eq!(steps[2].label, "Wire settings toggle");
+    }
+
+    #[test]
+    fn parser_accepts_next_steps_alias_and_trailing_commas() {
+        let raw = "Done.\n<!-- next_steps: [\
+            {\"label\":\"Run composer tests\",\"prompt\":\"Run cargo test composer_view::tests\",},\
+            {\"label\":\"Commit drag fix\",\"prompt\":\"Commit window.rs and composer_view.rs\"},\
+        ] -->.";
+        assert_eq!(strip_next_steps_for_display(raw, false), "Done.");
+        let parsed = parse_agent_next_steps(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "Run composer tests");
+        assert_eq!(parsed[1].0, "Commit drag fix");
+    }
+
+    #[test]
+    fn compute_next_steps_infers_offer_question_when_agent_omits_comment() {
+        let mut t = Thread::new(1, 0);
+        t.state = ThreadState::Done;
+        t.blocks.push(Block::User(Message::now("Why no checklist?")));
+        t.blocks.push(Block::Text(
+            "Because Build mode does not enforce it.\n\nWant me to add that rule to your global rules for you?"
+                .into(),
+        ));
+        let steps = compute_next_steps(&t, None, 500_000, true);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].label, "Add that rule to your");
+        assert_eq!(
+            steps[0].action,
+            NextStepAction::Prompt("Yes, go ahead and add that rule to your global rules.".into())
+        );
+    }
+
+    #[test]
+    fn compute_next_steps_offers_tests_commit_and_diff_after_verified_edits() {
+        let mut t = Thread::new(1, 0);
+        t.state = ThreadState::Done;
+        t.blocks.push(Block::User(Message::now("Fix drag drop")));
+        t.blocks.push(Block::Tool(ToolCall {
+            id: "1".into(),
+            kind: Kind::Edit,
+            title: "Edit window.rs".into(),
+            status: Status::Done,
+            output: String::new(),
+            diffs: vec![FileDiff {
+                path: PathBuf::from("vendor/gpui/src/platform/mac/window.rs"),
+                old: Some("a".into()),
+                new: "b".into(),
+            }],
+            locations: vec![],
+            subagent: None,
+        }));
+        t.blocks.push(Block::Tool(ToolCall {
+            id: "2".into(),
+            kind: Kind::Execute,
+            title: "cargo test".into(),
+            status: Status::Done,
+            output: "ok".into(),
+            diffs: vec![],
+            locations: vec![],
+            subagent: None,
+        }));
+        t.blocks.push(Block::Text("Fixed drag-and-drop.".into()));
+
+        let steps = compute_next_steps(&t, None, 500_000, true);
+        let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["Add tests", "Commit changes", "Review diff"]);
+    }
+
+    #[test]
+    fn compute_next_steps_offers_implement_fix_after_readonly_bug_diagnosis() {
+        let mut t = Thread::new(1, 0);
+        t.state = ThreadState::Done;
+        t.blocks
+            .push(Block::User(Message::now("Why can't I drag images?")));
+        t.blocks.push(Block::Tool(ToolCall {
+            id: "1".into(),
+            kind: Kind::Read,
+            title: "Read window.rs".into(),
+            status: Status::Done,
+            output: String::new(),
+            diffs: vec![],
+            locations: vec![PathBuf::from("vendor/gpui/src/platform/mac/window.rs")],
+            subagent: None,
+        }));
+        t.blocks.push(Block::Text(
+            "Root cause: window.rs only registers NSFilenamesPboardType.".into(),
+        ));
+
+        let steps = compute_next_steps(&t, None, 500_000, true);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].label, "Implement fix");
     }
 }

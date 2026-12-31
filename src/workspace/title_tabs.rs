@@ -223,6 +223,7 @@ impl Workspace {
     pub(super) fn tab_name(&self, kind: &TabKind) -> (String, String) {
         match kind {
             TabKind::Prototype(dir) => (crate::model::folder_name(dir), "Prototype".to_string()),
+            TabKind::GrokUsage => ("Grok Usage".to_string(), "grok.com/dashboard/usage".to_string()),
             TabKind::Commits(root) => ("Commits".to_string(), crate::model::folder_name(root)),
             TabKind::Chat => ("Chat".to_string(), String::new()),
             TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) => {
@@ -342,6 +343,7 @@ impl Workspace {
                         format!("Sign in · {label}\n{}", full(cwd))
                     }
                     TabKind::Prototype(dir) => format!("Prototype · {}", full(dir)),
+                    TabKind::GrokUsage => "Grok Usage · grok.com/dashboard/usage".to_string(),
                 };
                 SharedString::from(if stale { format!("{what}\nOut of date — open it to see why") } else { what })
             };
@@ -554,6 +556,7 @@ impl Workspace {
             | TabKind::DevServerLog(_)
             | TabKind::Commits(_)
             | TabKind::Prototype(_)
+            | TabKind::GrokUsage
             | TabKind::LoginTerminal { .. } => None,
         }
     }
@@ -598,6 +601,9 @@ impl Workspace {
             TabKind::LoginTerminal { id, .. } => return self.login_terminal_view(*id, cx),
             TabKind::Prototype(dir) => {
                 return self.prototype_view(tab_id, dir, window, cx);
+            }
+            TabKind::GrokUsage => {
+                return self.grok_usage_tab_view(window, cx);
             }
         };
         let colors = palette(cx);
@@ -672,10 +678,29 @@ impl Workspace {
             (e + re, w + rw)
         });
         let limit = self.limit_item(cx);
-        let usage = self
-            .current_thread()
-            .and_then(|thread| thread.usage)
-            .filter(|(_, size)| *size > 0);
+        let usage = self.current_thread().and_then(|thread| {
+            if let Some((used, size)) = thread.usage.filter(|(_, size)| *size > 0) {
+                return Some((used, size, false));
+            }
+            let size = thread.inferred_context_window()?;
+            let used = thread
+                .latest_audit
+                .as_ref()
+                .map(|a| {
+                    if a.used_tokens > 0 {
+                        a.used_tokens
+                    } else {
+                        a.instructions_tokens
+                            + a.skills_tokens
+                            + a.frontmatter_tokens
+                            + a.tool_output_tokens
+                            + a.conversation_tokens
+                            + a.system_tokens
+                    }
+                })
+                .unwrap_or(0);
+            Some((used, size, true))
+        });
         let has_usage = usage.is_some();
         let has_limit = limit.is_some();
         row()
@@ -820,9 +845,10 @@ impl Workspace {
             .when_some(limit, |s, item| {
                 s.child(item).when(has_usage, |s| s.child(divider(colors)))
             })
-            .when_some(usage, |s, (used, size)| {
+            .when_some(usage, |s, (used, size, estimated)| {
                 let ratio = (used as f32 / size as f32).clamp(0., 1.);
                 let percent = (ratio * 100.).round() as u64;
+                let prefix = if estimated { "~" } else { "" };
                 s.child(
                     row()
                         .id("status-context-usage")
@@ -833,7 +859,7 @@ impl Workspace {
                         .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                         .child(super::context_meter::ring(ratio, colors))
                         .child(format!(
-                            "{} / {} · {percent}%",
+                            "{prefix}{} / {} · {percent}%",
                             super::dashboard::fmt_tokens(used),
                             super::dashboard::fmt_tokens(size)
                         ))
@@ -855,10 +881,21 @@ impl Workspace {
         let colors = palette(cx);
         let thread = self.current_thread()?;
         let is_antigravity = self.current_agent_is_antigravity();
+        let is_grok = self.current_agent_is_grok();
         let now = chrono::Utc::now().timestamp();
         // A window that has reset no longer says anything.
         let limit = if is_antigravity {
             self.gemini_weekly_limit()
+        } else if is_grok {
+            self.grok_weekly_limit().or_else(|| {
+                self.limits.get(&thread.agent).and_then(|limits| {
+                    limits
+                        .values()
+                        .filter(|limit| limit.resets_at.is_none_or(|at| at > now))
+                        .min_by_key(|limit| (limit.status != LimitStatus::Rejected, limit.rank()))
+                        .cloned()
+                })
+            })
         } else {
             self.limits.get(&thread.agent).and_then(|limits| {
                 limits
@@ -872,6 +909,13 @@ impl Workspace {
             let loading = self.antigravity_snapshot().is_some_and(|snapshot| snapshot.refreshing);
             let label = if loading { "Week …" } else { "Week unavailable" };
             (colors.muted, label.to_owned(), None, None, "Antigravity usage".to_owned(), false)
+        } else if is_grok && limit.is_none() {
+            let label = if self.grok_usage.refreshing {
+                "Week …"
+            } else {
+                "Grok quota"
+            };
+            (colors.muted, label.to_owned(), None, None, "Connect grok.com/dashboard/usage".to_owned(), false)
         } else {
             let limit = limit?;
             let resets = limit
@@ -972,8 +1016,8 @@ impl Workspace {
                     .child(prefix)
                     .when_some(meter_el, |r, el| r.child(el))
                     .when_some(resets_suffix, |r, suffix| r.child(suffix))
-                    .on_hover(cx.listener(|s, hovered: &bool, _, cx| {
-                        s.set_usage_hovered(true, *hovered, cx);
+                    .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+                        s.toggle_usage(!e.is_keyboard(), cx);
                     })),
             )
             .into_any_element(),

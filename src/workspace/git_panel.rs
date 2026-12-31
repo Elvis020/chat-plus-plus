@@ -1034,7 +1034,7 @@ impl Workspace {
 
     pub(super) fn changes_page(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
-        let mut page = col().size_full().flex_1().min_h_0();
+        let mut page = col().size_full().w_full().min_w_0().flex_1().min_h_0();
         let Some(folder) = self.git_folder() else {
             return page.child(empty(colors, Glyph::Branch, "No project", "Open a project to see Git changes."));
         };

@@ -166,7 +166,7 @@ impl LiveActivityScroll {
                     .max_h(max_height)
                     .overflow_y_scroll()
                     .track_scroll(&self.handle)
-                    .child(div().w_full().min_w_0().child(body)),
+                    .child(div().w_full().min_w_0().pb(px(14.)).child(body)),
             )
             .child(self.overlay(fade, reduced))
             .into_any_element()

@@ -250,6 +250,99 @@ pub fn working_dots((prefix, key): (&'static str, usize), color: u32) -> AnyElem
         )
         .into_any_element()
 }
+
+/// Linearly blend two 24-bit RGB colors in sRGB space and return an opaque `Hsla`.
+fn lerp_rgb(base: u32, highlight: u32, t: f32) -> Hsla {
+    let a = gpui::rgb(base);
+    let b = gpui::rgb(highlight);
+    let t = t.clamp(0., 1.);
+    gpui::Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: 1.0,
+    }
+    .into()
+}
+
+/// Compute per-run `(byte_len, highlight_weight)` slices for a sweeping left-to-right
+/// shimmer band at normalized phase `delta` in `0.0..=1.0`. Adjacent base-color
+/// characters merge into a single run to keep text shaping cheap.
+fn shimmer_weights(text: &str, delta: f32) -> Vec<(usize, f32)> {
+    const HALF_WIDTH: f32 = 0.22;
+    let total = text.chars().count();
+    if total == 0 {
+        return Vec::new();
+    }
+    let center = -0.30 + delta * 1.60;
+    let denom = (total.saturating_sub(1)).max(1) as f32;
+    let mut runs: Vec<(usize, f32)> = Vec::with_capacity(total.min(24));
+    for (idx, ch) in text.chars().enumerate() {
+        let frac = idx as f32 / denom;
+        let dist = (frac - center).abs() / HALF_WIDTH;
+        let weight = if dist >= 1.0 {
+            0.0
+        } else {
+            0.5 * (1.0 + (dist * std::f32::consts::PI).cos())
+        };
+        let len = ch.len_utf8();
+        if let Some((prev_len, prev_w)) = runs.last_mut()
+            && (*prev_w - weight).abs() < 0.02
+        {
+            *prev_len += len;
+        } else {
+            runs.push((len, weight));
+        }
+    }
+    runs
+}
+
+/// Left-to-right sweeping highlight over muted text (borrowed from beautifului.dev's
+/// `<Shimmer>` for active task plan steps): base `quiet` ink with a bright `text`
+/// band gliding across over 1.8s. Falls back to static bright text under reduced motion.
+pub fn shimmer_text(
+    (prefix, key): (&'static str, usize),
+    text: impl Into<SharedString>,
+    base: u32,
+    highlight: u32,
+) -> AnyElement {
+    use gpui::{Animation, AnimationExt, Font, FontFeatures, FontStyle, StyledText, TextRun};
+    use std::time::Duration;
+
+    let text: SharedString = text.into();
+    if crate::motion::reduced() || text.is_empty() {
+        return div().text_color(rgb(highlight)).child(text).into_any_element();
+    }
+
+    div()
+        .with_animation(
+            (prefix, key),
+            Animation::new(Duration::from_millis(1800)).repeat(),
+            move |el, delta| {
+                let font = Font {
+                    family: crate::theme::ui_font(),
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: FontWeight::NORMAL,
+                    style: FontStyle::Normal,
+                };
+                let runs = shimmer_weights(text.as_ref(), delta)
+                    .into_iter()
+                    .map(|(len, weight)| TextRun {
+                        len,
+                        font: font.clone(),
+                        color: lerp_rgb(base, highlight, weight),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    })
+                    .collect();
+                el.child(StyledText::new(text.clone()).with_runs(runs))
+            },
+        )
+        .into_any_element()
+}
+
 pub fn count_badge(colors: Palette, n: usize) -> Div {
     div()
         .flex_shrink_0()
@@ -477,11 +570,32 @@ pub fn split_path(path: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     // No glob import: `gpui::test` would shadow the built-in `#[test]`.
-    use super::split_path;
+    use super::{shimmer_weights, split_path};
 
     #[test]
     fn splits_paths() {
         assert_eq!(split_path("src/workspace/ui.rs"), ("ui.rs", "src/workspace"));
         assert_eq!(split_path("README.md"), ("README.md", ""));
+    }
+
+    #[test]
+    fn shimmer_weights_preserve_utf8_len_and_sweep_left_to_right() {
+        let sample = "Pulling last summer’s pistachio sales";
+        let early = shimmer_weights(sample, 0.2);
+        let late = shimmer_weights(sample, 0.8);
+        assert_eq!(early.iter().map(|(len, _)| *len).sum::<usize>(), sample.len());
+        assert_eq!(late.iter().map(|(len, _)| *len).sum::<usize>(), sample.len());
+        let peak_offset = |runs: &[(usize, f32)]| -> usize {
+            let mut offset = 0;
+            let mut best = (0usize, -1.0_f32);
+            for &(len, weight) in runs {
+                if weight > best.1 {
+                    best = (offset, weight);
+                }
+                offset += len;
+            }
+            best.0
+        };
+        assert!(peak_offset(&late) > peak_offset(&early));
     }
 }

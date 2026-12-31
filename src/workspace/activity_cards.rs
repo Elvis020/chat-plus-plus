@@ -837,67 +837,411 @@ impl Workspace {
             .child(label)
     }
 
-    /// The agent's plan as a calm checklist card: a muted check for done
-    /// tasks, the animated dot grid for the active one, a hollow ring for
-    /// tasks still to come. Used in the live board and the strip above the
-    /// composer so tasks always look the same.
+    /// Format milliseconds as a compact `m:ss` clock (e.g. `0:04`, `2:15`).
+    fn plan_clock(ms: u64) -> String {
+        let secs = ms / 1000;
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+
+    /// The agent's plan as a structured Task Plan card (adapted from beautifului.dev):
+    /// green check for done tasks, our preserved animated dot grid + sweeping shimmer
+    /// text highlight for the active task, dashed hollow ring for upcoming tasks,
+    /// status pill + elapsed clock header, step-progress footer, and a clickable
+    /// folded summary bar once all steps finish.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_checklist(
+        &self,
         colors: Palette,
         thread_id: usize,
+        plan_key: (usize, usize),
         key: &'static str,
         plan: &[(crate::agent::Step, String)],
         busy: bool,
+        awaiting_user: bool,
+        elapsed_ms: Option<u64>,
+        cx: &mut Context<Self>,
     ) -> Div {
         use crate::agent::Step;
-        let mut card = col()
+
+        let total = plan.len();
+        let done = plan.iter().filter(|(s, _)| *s == Step::Done).count();
+        let all_done = total > 0 && done == total;
+        let step_word = if total == 1 { "step" } else { "steps" };
+
+        // Once finished and not busy, fold into a single-line summary bar unless expanded.
+        if all_done && !busy && !self.open_plans.contains(&plan_key) {
+            let summary = match elapsed_ms.filter(|&ms| ms >= 1000) {
+                Some(ms) => format!("Plan finished in {}", Self::plan_clock(ms)),
+                None => "Plan finished".to_string(),
+            };
+            let fold_motion = self
+                .plan_motion
+                .get(&plan_key)
+                .copied()
+                .filter(|m| m.started_at().elapsed() < Duration::from_millis(550));
+            let bar = col()
+                .w_full()
+                .rounded(px(colors.corner(10.)))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+                .bg(Hsla::from(rgb(colors.panel)).opacity(0.72))
+                .overflow_hidden()
+                .child(
+                    row()
+                        .id(SharedString::from(format!("{key}-fold-{}-{}", plan_key.0, plan_key.1)))
+                        .w_full()
+                        .px(px(14.))
+                        .py(px(9.))
+                        .gap(px(8.))
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45)))
+                        .active(|s| s.opacity(0.85))
+                        .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                            s.open_plans.insert(plan_key);
+                            if !e.is_keyboard() {
+                                let motion_id = s.next_motion_action();
+                                s.plan_motion.insert(plan_key, motion_id);
+                            } else {
+                                s.plan_motion.remove(&plan_key);
+                            }
+                            s.transcript_summary_revision
+                                .set(s.transcript_summary_revision.get().wrapping_add(1));
+                            cx.notify();
+                        }))
+                        .child(
+                            icon(IconName::CircleCheck)
+                                .size(px(14.))
+                                .text_color(rgb(colors.green))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::scaled_ui(12.5)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(crate::motion::cascade_text(
+                                    SharedString::from(format!(
+                                        "{key}-fold-title-{}-{}",
+                                        plan_key.0, plan_key.1
+                                    )),
+                                    summary,
+                                    rgb(colors.text).into(),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono())
+                                .text_size(px(crate::theme::scaled_mono(11.)))
+                                .text_color(rgb(colors.quiet))
+                                .child(format!("· {total} {step_word}")),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            icon(IconName::ChevronDown)
+                                .size(px(12.))
+                                .text_color(rgb(colors.quiet))
+                                .flex_shrink_0(),
+                        ),
+                );
+            if let Some(motion) = fold_motion
+                && !crate::motion::reduced()
+            {
+                return col().w_full().child(
+                    crate::motion::stagger_in(
+                        SharedString::from(format!(
+                            "{key}-fold-enter-{}-{}-{}",
+                            plan_key.0,
+                            plan_key.1,
+                            motion.id()
+                        )),
+                        Duration::ZERO,
+                        Duration::from_millis(280),
+                        point(px(0.), px(4.)),
+                        bar,
+                    )
+                    .started_at(motion.started_at()),
+                );
+            }
+            return bar;
+        }
+
+        let active_step_num = plan
+            .iter()
+            .position(|(s, _)| *s == Step::Doing)
+            .map(|i| i + 1)
+            .unwrap_or_else(|| (done + 1).min(total.max(1)));
+
+        let status_badge: AnyElement = if busy && awaiting_user {
+            div()
+                .flex_shrink_0()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(rgb(colors.amber_tint))
+                .text_size(px(crate::theme::scaled_ui(11.)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.amber))
+                .child("Waiting for you")
+                .into_any_element()
+        } else if busy {
+            div()
+                .flex_shrink_0()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(rgb(colors.green_tint))
+                .text_size(px(crate::theme::scaled_ui(11.)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.green))
+                .child("Running")
+                .into_any_element()
+        } else if all_done {
+            row()
+                .flex_shrink_0()
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(rgb(colors.green_tint))
+                        .text_size(px(crate::theme::scaled_ui(11.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.green))
+                        .child("Done"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{key}-collapse-{}-{}", plan_key.0, plan_key.1)))
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(colors.corner(5.)))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(colors.hover)))
+                        .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                            s.open_plans.remove(&plan_key);
+                            if !e.is_keyboard() {
+                                let motion_id = s.next_motion_action();
+                                s.plan_motion.insert(plan_key, motion_id);
+                            } else {
+                                s.plan_motion.remove(&plan_key);
+                            }
+                            s.transcript_summary_revision
+                                .set(s.transcript_summary_revision.get().wrapping_add(1));
+                            cx.notify();
+                        }))
+                        .child(
+                            icon(IconName::ChevronUp)
+                                .size(px(12.))
+                                .text_color(rgb(colors.quiet)),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_shrink_0()
+                .font_family(mono())
+                .text_size(px(crate::theme::scaled_mono(11.)))
+                .text_color(rgb(colors.quiet))
+                .child(format!("{done}/{total}"))
+                .into_any_element()
+        };
+
+        let header = row()
             .w_full()
             .px(px(14.))
-            .py(px(8.))
-            .rounded(px(colors.corner(12.)))
-            .border_1()
+            .py(px(9.))
+            .gap(px(8.))
+            .items_center()
+            .border_b_1()
             .border_color(rgb(colors.row_border))
-            .bg(Hsla::from(rgb(colors.panel)).opacity(0.6));
+            .child(
+                div()
+                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.text))
+                    .child("Task plan"),
+            )
+            .child(
+                div()
+                    .font_family(mono())
+                    .text_size(px(crate::theme::scaled_mono(11.)))
+                    .text_color(rgb(colors.quiet))
+                    .child(if busy {
+                        elapsed_ms
+                            .map(Self::plan_clock)
+                            .unwrap_or_else(|| format!("{total} {step_word}"))
+                    } else {
+                        format!("{total} {step_word}")
+                    }),
+            )
+            .child(div().flex_1())
+            .child(status_badge);
+
+        let mut rows = col().w_full().px(px(14.)).py(px(6.));
         for (idx, (step, text)) in plan.iter().enumerate() {
+            let is_active = *step == Step::Doing && busy;
             let mark: AnyElement = match step {
                 Step::Done => icon(IconName::CircleCheck)
                     .size(px(14.))
-                    .text_color(rgb(colors.quiet))
+                    .text_color(rgb(colors.green))
                     .into_any_element(),
-                Step::Doing if busy => working_dots((key, thread_id.saturating_mul(256).saturating_add(idx)), colors.muted),
-                // Left in progress by a stop: a still ring, no motion.
+                // Preserve our 2x2 animated dot grid for the in-progress task.
+                Step::Doing if busy => working_dots(
+                    (key, thread_id.saturating_mul(256).saturating_add(idx)),
+                    colors.muted,
+                ),
+                // Upcoming (or stopped) step: dashed hollow ring.
                 Step::Doing | Step::Todo => div()
                     .size(px(14.))
                     .rounded_full()
                     .border_1()
+                    .border_dashed()
                     .border_color(rgb(colors.muted))
                     .into_any_element(),
             };
+            let label: AnyElement = if is_active {
+                shimmer_text(
+                    (key, thread_id.saturating_mul(256).saturating_add(idx).saturating_add(100_000)),
+                    text.clone(),
+                    colors.quiet,
+                    colors.text,
+                )
+            } else {
+                let text_color = if *step == Step::Done {
+                    colors.quiet
+                } else {
+                    colors.text
+                };
+                crate::motion::cascade_text(
+                    SharedString::from(format!(
+                        "{key}-todo-text-{}-{}-{idx}",
+                        plan_key.0, plan_key.1
+                    )),
+                    text.clone(),
+                    rgb(text_color).into(),
+                )
+                .into_any_element()
+            };
+            let step_row = row()
+                .min_h(px(28.))
+                .py(px(4.))
+                .gap(px(12.))
+                .items_center()
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(mark),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(crate::theme::scaled_ui(13.)))
+                        .line_height(px(19.))
+                        .child(label),
+                );
+            let plan_unfold = self
+                .plan_motion
+                .get(&plan_key)
+                .copied()
+                .filter(|m| m.started_at().elapsed() < Duration::from_millis(900));
+            if !crate::motion::reduced()
+                && (plan_unfold.is_some() || busy)
+            {
+                let delay = Duration::from_millis((idx.min(8) as u64) * 32);
+                let mut animated = crate::motion::stagger_in(
+                    SharedString::from(format!(
+                        "{key}-step-enter-{}-{}-{idx}-{}",
+                        plan_key.0,
+                        plan_key.1,
+                        plan_unfold.map_or(0, super::MotionAction::id)
+                    )),
+                    delay,
+                    Duration::from_millis(280),
+                    point(px(0.), px(5.)),
+                    step_row,
+                );
+                if let Some(motion) = plan_unfold {
+                    animated = animated.started_at(motion.started_at());
+                }
+                rows = rows.child(animated);
+            } else {
+                rows = rows.child(step_row);
+            }
+        }
+
+        let mut card = col()
+            .w_full()
+            .rounded(px(colors.corner(10.)))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .bg(Hsla::from(rgb(colors.panel)).opacity(0.72))
+            .overflow_hidden()
+            .child(header)
+            .child(rows);
+
+        if busy {
+            let footer_note = if awaiting_user {
+                format!("Paused on step {active_step_num}")
+            } else {
+                format!("Step {active_step_num} of {total}")
+            };
             card = card.child(
                 row()
-                    .min_h(px(28.))
-                    .py(px(4.))
-                    .gap(px(12.))
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(7.))
+                    .gap(px(8.))
                     .items_center()
+                    .border_t_1()
+                    .border_color(rgb(colors.row_border))
+                    .bg(Hsla::from(rgb(colors.hover)).opacity(0.26))
                     .child(
                         div()
-                            .w(px(16.))
+                            .font_family(mono())
+                            .text_size(px(crate::theme::scaled_mono(11.)))
+                            .text_color(rgb(colors.quiet))
+                            .child(footer_note),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{key}-stop-{}-{}", plan_key.0, plan_key.1)))
                             .flex_shrink_0()
+                            .h(px(22.))
+                            .px(px(9.))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .child(mark),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(crate::theme::scaled_ui(13.)))
-                            .line_height(px(19.))
-                            .text_color(rgb(if *step == Step::Done { colors.quiet } else { colors.text }))
-                            .child(text.clone()),
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .text_size(px(crate::theme::scaled_ui(11.)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.muted))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.text_color(rgb(colors.red))
+                                    .border_color(Hsla::from(rgb(colors.red)).opacity(0.45))
+                                    .bg(Hsla::from(rgb(colors.red_tint)).opacity(0.6))
+                            })
+                            .active(|s| s.opacity(0.8))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                cx.stop_propagation();
+                                s.stop(cx);
+                            }))
+                            .child("Stop"),
                     ),
             );
         }
+
         card
     }
 
@@ -938,6 +1282,7 @@ impl Workspace {
         start: usize,
         end: usize,
         live: bool,
+        summary_motion: Option<super::MotionAction>,
         cx: &mut Context<Self>,
     ) -> Div {
         let thread_id = thread.id;
@@ -1003,7 +1348,12 @@ impl Workspace {
             feed = feed.child(Self::overflow_note(colors, board_key, hidden, cx));
         }
 
-        let live_motion = live && !crate::motion::reduced();
+        let reduced = crate::motion::reduced();
+        let live_motion = live && !reduced;
+        let live_burst_group = thread_id.wrapping_mul(100_003).wrapping_add(start);
+        let cascade_motion = summary_motion
+            .filter(|m| !reduced && m.started_at().elapsed() < Duration::from_millis(950));
+        let mut row_slot: usize = 0;
         for index in visible_indices {
             let Some(block) = thread.blocks.get(index) else {
                 continue;
@@ -1023,64 +1373,92 @@ impl Workspace {
                             .unwrap_or_else(|| super::tilde(&diff.path));
                         let tip = super::tilde(&diff.path);
                         let open_path = diff.path.clone();
-                        feed = feed.child(
-                            row()
-                                .id(SharedString::from(format!(
-                                    "tl-edit-{thread_id}-{index}-{diff_idx}"
-                                )))
-                                .h(px(24.))
-                                .px(px(4.))
-                                .gap(px(6.))
-                                .items_center()
-                                .rounded(px(colors.corner(4.)))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45)))
-                                .active(|s| s.opacity(0.8))
-                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.open(TabKind::Diff(open_path.clone()), cx)
-                                }))
-                                .child(
+                        let edit_row = row()
+                            .id(SharedString::from(format!(
+                                "tl-edit-{thread_id}-{index}-{diff_idx}"
+                            )))
+                            .h(px(24.))
+                            .px(px(4.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(px(colors.corner(4.)))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45)))
+                            .active(|s| s.opacity(0.8))
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.open(TabKind::Diff(open_path.clone()), cx)
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child(verb),
+                            )
+                            .child(
+                                Icon::empty()
+                                    .path(kind_icon)
+                                    .size(px(13.))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(kind_tint.color(colors))),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                                    .text_color(rgb(colors.text))
+                                    .child(name),
+                            )
+                            .when(adds > 0 || dels > 0, |s| {
+                                s.child(stat(colors, adds as u32, dels as u32))
+                            })
+                            .when(tool.status == Status::Failed, |s| {
+                                s.child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(crate::theme::scaled_ui(12.5)))
-                                        .text_color(rgb(colors.muted))
-                                        .child(verb),
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(rgb(colors.red_tint))
+                                        .font_family(mono())
+                                        .text_size(px(crate::theme::scaled_mono(10.)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(colors.red))
+                                        .child("failed"),
                                 )
-                                .child(
-                                    Icon::empty()
-                                        .path(kind_icon)
-                                        .size(px(13.))
-                                        .flex_shrink_0()
-                                        .text_color(rgb(kind_tint.color(colors))),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(crate::theme::scaled_ui(12.5)))
-                                        .text_color(rgb(colors.text))
-                                        .child(name),
-                                )
-                                .when(adds > 0 || dels > 0, |s| {
-                                    s.child(stat(colors, adds as u32, dels as u32))
-                                })
-                                .when(tool.status == Status::Failed, |s| {
-                                    s.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .rounded_full()
-                                            .bg(rgb(colors.red_tint))
-                                            .font_family(mono())
-                                            .text_size(px(crate::theme::scaled_mono(10.)))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(colors.red))
-                                            .child("failed"),
-                                    )
-                                }),
-                        );
+                            });
+                        let slot = row_slot;
+                        row_slot += 1;
+                        feed = feed.child(if let Some(motion) = cascade_motion {
+                            crate::motion::stagger_in(
+                                SharedString::from(format!(
+                                    "tl-edit-cascade-{thread_id}-{index}-{diff_idx}-{}",
+                                    motion.id()
+                                )),
+                                Duration::from_millis((slot.min(8) as u64) * 32),
+                                Duration::from_millis(280),
+                                point(px(0.), px(5.)),
+                                edit_row,
+                            )
+                            .started_at(motion.started_at())
+                            .into_any_element()
+                        } else if live_motion {
+                            crate::motion::stagger_in(
+                                SharedString::from(format!(
+                                    "tl-edit-enter-{thread_id}-{index}-{diff_idx}"
+                                )),
+                                Duration::ZERO,
+                                Duration::from_millis(280),
+                                point(px(0.), px(5.)),
+                                edit_row,
+                            )
+                            .live_burst(live_burst_group, 28, 6)
+                            .into_any_element()
+                        } else {
+                            edit_row.into_any_element()
+                        });
                     }
                 }
                 Block::Tool(tool) => {
@@ -1097,13 +1475,30 @@ impl Workspace {
                     } else {
                         self.tool_timeline_step(window, colors, thread_id, index, tool, cx)
                     };
-                    feed = feed.child(if live_motion {
-                        crate::motion::entrance(
-                            SharedString::from(format!("tl-tool-enter-{thread_id}-{index}")),
-                            true,
-                            crate::motion::Surface::Accordion,
+                    let slot = row_slot;
+                    row_slot += 1;
+                    feed = feed.child(if let Some(motion) = cascade_motion {
+                        crate::motion::stagger_in(
+                            SharedString::from(format!(
+                                "tl-tool-cascade-{thread_id}-{index}-{}",
+                                motion.id()
+                            )),
+                            Duration::from_millis((slot.min(8) as u64) * 32),
+                            Duration::from_millis(280),
+                            point(px(0.), px(5.)),
                             step,
                         )
+                        .started_at(motion.started_at())
+                        .into_any_element()
+                    } else if live_motion {
+                        crate::motion::stagger_in(
+                            SharedString::from(format!("tl-tool-enter-{thread_id}-{index}")),
+                            Duration::ZERO,
+                            Duration::from_millis(280),
+                            point(px(0.), px(5.)),
+                            step,
+                        )
+                        .live_burst(live_burst_group, 28, 6)
                         .into_any_element()
                     } else {
                         step.into_any_element()
@@ -1112,6 +1507,16 @@ impl Workspace {
                 Block::Thought(text) => {
                     let lines = thought_lines(text);
                     let latest = lines.last().map(|s| s.as_ref()).unwrap_or("");
+                    let thought_body: AnyElement = if live_motion {
+                        crate::motion::cascade_text(
+                            SharedString::from(format!("tl-thought-text-{thread_id}-{index}")),
+                            latest.to_string(),
+                            rgb(colors.quiet).into(),
+                        )
+                        .into_any_element()
+                    } else {
+                        div().child(latest.to_string()).into_any_element()
+                    };
                     let step = row()
                         .h(px(22.))
                         .px(px(4.))
@@ -1119,14 +1524,31 @@ impl Workspace {
                         .items_center()
                         .text_size(px(crate::theme::scaled_ui(12.)))
                         .text_color(rgb(colors.quiet))
-                        .child(div().flex_1().min_w_0().truncate().child(latest.to_string()));
-                    feed = feed.child(if live_motion {
-                        crate::motion::entrance(
-                            SharedString::from(format!("tl-thought-enter-{thread_id}-{index}")),
-                            true,
-                            crate::motion::Surface::Fade,
+                        .child(div().flex_1().min_w_0().truncate().child(thought_body));
+                    let slot = row_slot;
+                    row_slot += 1;
+                    feed = feed.child(if let Some(motion) = cascade_motion {
+                        crate::motion::stagger_in(
+                            SharedString::from(format!(
+                                "tl-thought-cascade-{thread_id}-{index}-{}",
+                                motion.id()
+                            )),
+                            Duration::from_millis((slot.min(8) as u64) * 32),
+                            Duration::from_millis(280),
+                            point(px(0.), px(4.)),
                             step,
                         )
+                        .started_at(motion.started_at())
+                        .into_any_element()
+                    } else if live_motion {
+                        crate::motion::stagger_in(
+                            SharedString::from(format!("tl-thought-enter-{thread_id}-{index}")),
+                            Duration::ZERO,
+                            Duration::from_millis(280),
+                            point(px(0.), px(4.)),
+                            step,
+                        )
+                        .live_burst(live_burst_group, 28, 6)
                         .into_any_element()
                     } else {
                         step.into_any_element()
@@ -1229,7 +1651,24 @@ impl Workspace {
                     if live { colors.amber } else { colors.blue },
                 ))
             })
-            .child(div().min_w_0().truncate().child(header_label))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(crate::motion::cascade_text(
+                        SharedString::from(format!(
+                            "summary-label-{thread_id}-{start}-{}",
+                            if live { "live" } else { "done" }
+                        )),
+                        header_label,
+                        rgb(if live || expanded {
+                            colors.muted
+                        } else {
+                            colors.quiet
+                        })
+                        .into(),
+                    )),
+            )
             .when_some(plan_counts, |s, (done, total)| {
                 let label = if done == total {
                     format!("{done}/{total} done")
@@ -1349,8 +1788,18 @@ impl Workspace {
         }
 
         let live_checklist = show_live_plan.then(|| {
-            Self::plan_checklist(colors, thread_id, "activity-plan-step", &thread.plan, true)
-                .debug_selector(|| "chat-plan-toggle".into())
+            self.plan_checklist(
+                colors,
+                thread_id,
+                (thread_id, start),
+                "activity-plan-step",
+                &thread.plan,
+                true,
+                thread.awaiting_user(),
+                elapsed_ms,
+                cx,
+            )
+            .debug_selector(|| "chat-plan-toggle".into())
         });
 
         if !expanded {
@@ -1358,8 +1807,9 @@ impl Workspace {
             const CHIPS: usize = 5;
             let chips = (!live && !edits.is_empty()).then(|| {
                 let mut chips_row = row().pl(px(14.)).pt(px(2.)).gap(px(5.)).flex_wrap();
+                let reduce = crate::motion::reduced();
                 for (i, (path, a, d)) in edits.iter().take(CHIPS).enumerate() {
-                    chips_row = chips_row.child(self.edit_chip(
+                    let chip = self.edit_chip(
                         colors,
                         SharedString::from(format!("work-chip-{thread_id}-{start}-{i}")),
                         path,
@@ -1367,27 +1817,73 @@ impl Workspace {
                         *d,
                         false,
                         cx,
-                    ));
+                    );
+                    if reduce {
+                        chips_row = chips_row.child(chip);
+                    } else {
+                        chips_row = chips_row.child(crate::motion::stagger_in(
+                            SharedString::from(format!("work-chip-enter-{thread_id}-{start}-{i}")),
+                            Duration::from_millis(45 + (i as u64) * 28),
+                            Duration::from_millis(280),
+                            point(px(0.), px(4.)),
+                            chip,
+                        ));
+                    }
                 }
                 if edits.len() > CHIPS {
-                    chips_row = chips_row.child(Self::more_changes_link(
+                    let more = Self::more_changes_link(
                         colors,
                         SharedString::from(format!("work-chip-more-{thread_id}-{start}")),
                         format!("+{} more", edits.len() - CHIPS),
                         cx,
-                    ));
+                    );
+                    if reduce {
+                        chips_row = chips_row.child(more);
+                    } else {
+                        chips_row = chips_row.child(crate::motion::stagger_in(
+                            SharedString::from(format!("work-chip-more-enter-{thread_id}-{start}")),
+                            Duration::from_millis(45 + (CHIPS as u64) * 28),
+                            Duration::from_millis(280),
+                            point(px(0.), px(4.)),
+                            more,
+                        ));
+                    }
                 }
                 chips_row
             });
+            let header_el: AnyElement = if !live && !crate::motion::reduced() {
+                crate::motion::stagger_in(
+                    SharedString::from(format!("summary-header-enter-{thread_id}-{start}")),
+                    Duration::ZERO,
+                    Duration::from_millis(280),
+                    point(px(0.), px(4.)),
+                    header,
+                )
+                .into_any_element()
+            } else {
+                header.into_any_element()
+            };
             return col()
                 .my(px(2.))
                 .gap(px(4.))
                 .children(live_checklist)
-                .child(header)
+                .child(header_el)
                 .children(chips);
         }
 
-        let feed = self.activity_timeline_feed(window, colors, thread, start, end, live, cx);
+        let summary_key = (thread_id, start);
+        let motion_id = self.summary_detail_motion.get(&summary_key).copied();
+        let summary_motion = collapsible.then_some(motion_id).flatten();
+        let feed = self.activity_timeline_feed(
+            window,
+            colors,
+            thread,
+            start,
+            end,
+            live,
+            summary_motion,
+            cx,
+        );
 
         // While the turn runs, only the live group is bounded and follows its
         // newest step. When the turn ends it falls back to the normal list.
@@ -1399,47 +1895,50 @@ impl Workspace {
                 super::live_activity::fade_color(&colors),
                 crate::motion::reduced(),
             )
+        } else if let Some(motion) = summary_motion
+            && !crate::motion::reduced()
+            && motion.started_at().elapsed() < Duration::from_millis(950)
+        {
+            let est_rows = (end.saturating_sub(start)).clamp(1, 14) as f32;
+            let est_height = px((est_rows * 28.0 + 14.0).min(380.0));
+            crate::motion::slide_height(
+                SharedString::from(format!(
+                    "timeline-drawer-{thread_id}-{start}-{}",
+                    motion.id()
+                )),
+                true,
+                est_height,
+                crate::motion::Surface::Accordion,
+                feed,
+            )
+            .started_at(motion.started_at())
+            .into_any_element()
         } else {
             feed.into_any_element()
         };
 
         let checklist = live_checklist.or_else(|| {
             show_turn_plan.then(|| {
-                Self::plan_checklist(
+                self.plan_checklist(
                     colors,
                     thread_id,
+                    (thread_id, start),
                     "activity-plan-step",
                     &thread.plan,
                     false,
+                    false,
+                    elapsed_ms,
+                    cx,
                 )
             })
         });
-
-        let summary_key = (thread_id, start);
-        let motion_id = self.summary_detail_motion.get(&summary_key).copied();
-        let surface = if collapsible
-            && motion_id.is_some_and(super::MotionAction::active)
-            && !crate::motion::reduced()
-        {
-            crate::motion::Surface::Accordion
-        } else {
-            crate::motion::Surface::Instant
-        };
 
         col()
             .my(px(3.))
             .gap(px(4.))
             .children(checklist)
             .child(header)
-            .child(crate::motion::entrance(
-                SharedString::from(format!(
-                    "timeline-body-{thread_id}-{start}-{}",
-                    motion_id.map_or(0, super::MotionAction::id)
-                )),
-                true,
-                surface,
-                body,
-            ))
+            .child(body)
     }
 
     fn tool_timeline_step(

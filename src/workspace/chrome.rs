@@ -84,6 +84,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
         TabKind::DevServerLog(_) => Glyph::Terminal.into(),
         TabKind::LoginTerminal { .. } => Glyph::Terminal.into(),
         TabKind::Prototype(_) => Glyph::Columns.into(),
+        TabKind::GrokUsage => Glyph::Grok.into(),
     }
 }
 

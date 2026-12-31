@@ -140,17 +140,91 @@ fn terminate_and_reap(child: &mut std::process::Child, pid: u32) {
     let _ = child.wait();
 }
 
+/// Build an effective `PATH` for shadow-verifier subprocesses.
+/// Dock-launched macOS apps start with a bare `/usr/bin:/bin:/usr/sbin:/sbin` PATH
+/// that omits `~/.cargo/bin`, Homebrew, and version-manager shims, so prefer the
+/// user's login-shell PATH, preserve the process PATH, and append standard tool dirs.
+fn verifier_path(
+    shell_path: Option<&str>,
+    process_path: Option<&str>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+
+    for raw in [shell_path, process_path].into_iter().flatten() {
+        for dir in std::env::split_paths(raw) {
+            push_unique(dir);
+        }
+    }
+
+    if let Some(home) = home {
+        let home = PathBuf::from(home);
+        push_unique(home.join(".cargo/bin"));
+        push_unique(home.join(".local/bin"));
+    }
+    for fallback in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"] {
+        push_unique(PathBuf::from(fallback));
+    }
+
+    let joined = std::env::join_paths(dirs).ok()?;
+    let text = joined.to_string_lossy().into_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Resolve a verifier executable before spawning so macOS `posix_spawn` does not
+/// search only the parent's bare GUI `PATH` (and relative repo shims like
+/// `./node_modules/.bin/tsc` resolve against `root` rather than the parent cwd).
+fn resolve_verifier_program(root: &Path, cmd: &str, effective_path: Option<&str>) -> PathBuf {
+    if cmd.contains('/') {
+        let p = Path::new(cmd);
+        if p.is_relative() {
+            let abs_root = if root.is_absolute() {
+                root.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(root))
+                    .unwrap_or_else(|_| root.to_path_buf())
+            };
+            return abs_root.join(p);
+        }
+        return p.to_path_buf();
+    }
+    crate::lsp::which(cmd, effective_path).unwrap_or_else(|| PathBuf::from(cmd))
+}
+
 fn run_command_bounded(
     root: &Path,
     cmd: &str,
     args: &[&str],
 ) -> Result<(bool, String), String> {
-    let mut command = Command::new(cmd);
+    let shell = crate::agent::shell_path();
+    let proc_path = std::env::var("PATH").ok();
+    let home = std::env::var_os("HOME");
+    let effective_path = verifier_path(shell.as_deref(), proc_path.as_deref(), home.as_deref());
+    run_command_bounded_with_path(root, cmd, args, effective_path.as_deref())
+}
+
+fn run_command_bounded_with_path(
+    root: &Path,
+    cmd: &str,
+    args: &[&str],
+    effective_path: Option<&str>,
+) -> Result<(bool, String), String> {
+    let program = resolve_verifier_program(root, cmd, effective_path);
+    let mut command = Command::new(&program);
     command
         .args(args)
         .current_dir(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(path) = effective_path {
+        command.env("PATH", path);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -502,28 +576,103 @@ fn build_failure_result(
 }
 
 /// Synchronously verify `root` using its fast check command (if any), combined
-/// with active `lsp_errors` and `dev_crash`.
+/// with active `lsp_errors`, `dev_crash`, and default `UiLintTier::Recommended`
+/// UI lint guardrails.
 pub fn verify_project_sync(
     root: &Path,
     touched_files: &[PathBuf],
     lsp_errors: &[String],
     dev_crash: Option<&str>,
 ) -> ShadowVerifyResult {
+    verify_project_sync_with_ui_lint(
+        root,
+        touched_files,
+        lsp_errors,
+        dev_crash,
+        crate::ui_lint::UiLintTier::default(),
+    )
+}
+
+/// Synchronously verify `root` using its fast compile/type check, optional web
+/// `oxlint`/`outtrue` UI linter, GPUI/Canvas static UI guardrails at
+/// `ui_lint_tier`, plus active `lsp_errors` and `dev_crash`.
+pub fn verify_project_sync_with_ui_lint(
+    root: &Path,
+    touched_files: &[PathBuf],
+    lsp_errors: &[String],
+    dev_crash: Option<&str>,
+    ui_lint_tier: crate::ui_lint::UiLintTier,
+) -> ShadowVerifyResult {
     let start = Instant::now();
     let detected = detect_fast_check_command(root);
-    let check_name = detected
-        .map(|(cmd, args)| format!("{cmd} {}", args.join(" ")))
-        .unwrap_or_else(|| "diagnostics".to_string());
-
-    let command_output = match detected {
-        Some((cmd, args)) => match run_command_bounded(root, cmd, args) {
-            Ok((true, _)) => None,
-            Ok((false, out)) => Some((out, true)),
-            Err(err_out) => Some((err_out, true)),
-        },
-        None => None,
+    let web_linter = if ui_lint_tier != crate::ui_lint::UiLintTier::Off {
+        crate::ui_lint::detect_web_ui_linter(root)
+    } else {
+        None
     };
 
+    let mut check_name = detected
+        .map(|(cmd, args)| format!("{cmd} {}", args.join(" ")))
+        .unwrap_or_else(|| "diagnostics".to_string());
+    if web_linter.is_some() {
+        if check_name == "diagnostics" {
+            check_name = "oxlint".to_string();
+        } else {
+            check_name.push_str(" + oxlint");
+        }
+    }
+
+    let mut combined_output = String::new();
+    let mut command_failed = false;
+
+    if let Some((cmd, args)) = detected {
+        match run_command_bounded(root, cmd, args) {
+            Ok((true, _)) => {}
+            Ok((false, out)) => {
+                command_failed = true;
+                combined_output.push_str(&out);
+            }
+            Err(err_out) => {
+                command_failed = true;
+                combined_output.push_str(&err_out);
+            }
+        }
+    }
+
+    if let Some((cmd, args)) = web_linter {
+        match run_command_bounded(root, cmd, args) {
+            Ok((true, _)) => {}
+            Ok((false, out)) => {
+                command_failed = true;
+                if !combined_output.is_empty() {
+                    combined_output.push('\n');
+                }
+                combined_output.push_str(&out);
+            }
+            Err(err_out) => {
+                command_failed = true;
+                if !combined_output.is_empty() {
+                    combined_output.push('\n');
+                }
+                combined_output.push_str(&err_out);
+            }
+        }
+    }
+
+    let ui_findings = crate::ui_lint::lint_touched_files(root, touched_files, ui_lint_tier);
+    let mut merged_lsp_and_ui: Vec<String> = lsp_errors.to_vec();
+    for finding in &ui_findings {
+        merged_lsp_and_ui.push(finding.format_diagnostic());
+    }
+    if !ui_findings.is_empty() && !check_name.contains("ui-lint") {
+        if check_name == "diagnostics" {
+            check_name = "ui-lint".to_string();
+        } else {
+            check_name.push_str(" + ui-lint");
+        }
+    }
+
+    let command_output = command_failed.then_some((combined_output, true));
     let duration_ms = start.elapsed().as_millis() as u64;
     let result = build_failure_result(
         root,
@@ -533,7 +682,7 @@ pub fn verify_project_sync(
             .as_ref()
             .map(|(s, failed)| (s.as_str(), *failed)),
         touched_files,
-        lsp_errors,
+        &merged_lsp_and_ui,
         dev_crash,
     );
 
@@ -705,5 +854,105 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s
         let ctx = ast_context_for_failures(&dir.path, &["src/long.rs:L55: bad".to_string()], &[])
             .expect("context for line 55");
         assert!(ctx.contains("55:     let x55 = 55;"));
+    }
+
+    #[test]
+    fn ui_lint_guardrails_integrate_into_shadow_verifier_and_honor_tier() {
+        let dir = TempDir::new("ui-lint-integration");
+        dir.write(
+            ".chat/canvases/demo/screens/home.html",
+            "<style>.card { color: #ff0000; outline: none; }</style>\n",
+        );
+        let touched = vec![dir.path.join(".chat/canvases/demo/screens/home.html")];
+
+        let failed = verify_project_sync_with_ui_lint(
+            &dir.path,
+            &touched,
+            &[],
+            None,
+            crate::ui_lint::UiLintTier::Recommended,
+        );
+        assert_eq!(failed.check_name, "ui-lint");
+        match failed.status {
+            ShadowVerifyStatus::Failed {
+                error_count,
+                repair_prompt,
+                ..
+            } => {
+                assert_eq!(error_count, 2);
+                assert!(repair_prompt.contains("canvas/no-raw-color"));
+                assert!(repair_prompt.contains("canvas/focus-visible"));
+            }
+            ShadowVerifyStatus::Passed => panic!("expected UI lint failures"),
+        }
+
+        let off = verify_project_sync_with_ui_lint(
+            &dir.path,
+            &touched,
+            &[],
+            None,
+            crate::ui_lint::UiLintTier::Off,
+        );
+        assert!(matches!(off.status, ShadowVerifyStatus::Passed));
+    }
+
+    #[test]
+    fn verifier_path_merges_shell_process_and_cargo_fallbacks_without_duplicates() {
+        let merged = verifier_path(
+            Some("/custom/bin:/usr/bin"),
+            Some("/usr/bin:/bin"),
+            Some(std::ffi::OsStr::new("/Users/tester")),
+        )
+        .expect("merged PATH");
+        let parts: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(parts[0], PathBuf::from("/custom/bin"));
+        assert_eq!(parts[1], PathBuf::from("/usr/bin"));
+        assert_eq!(parts[2], PathBuf::from("/bin"));
+        assert!(parts.contains(&PathBuf::from("/Users/tester/.cargo/bin")));
+        assert!(parts.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert_eq!(
+            parts.iter().filter(|p| **p == PathBuf::from("/usr/bin")).count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_and_spawn_verifier_program_uses_supplied_path_and_root_relative_shims() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tool_dir = TempDir::new("tool-bin");
+        let fake_cargo = tool_dir.path.join("fake-cargo-verifier");
+        fs::write(&fake_cargo, "#!/bin/sh\necho \"PATH=$PATH\"\n").unwrap();
+        let mut perms = fs::metadata(&fake_cargo).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_cargo, perms).unwrap();
+
+        let proj_dir = TempDir::new("proj-shim");
+        proj_dir.write("node_modules/.bin/tsc", "#!/bin/sh\nexit 0\n");
+        let shim = proj_dir.path.join("node_modules/.bin/tsc");
+        let mut shim_perms = fs::metadata(&shim).unwrap().permissions();
+        shim_perms.set_mode(0o755);
+        fs::set_permissions(&shim, shim_perms).unwrap();
+
+        let custom_path = format!("{}:/usr/bin:/bin", tool_dir.path.display());
+        assert_eq!(
+            resolve_verifier_program(&proj_dir.path, "fake-cargo-verifier", Some(&custom_path)),
+            fake_cargo
+        );
+        assert_eq!(
+            resolve_verifier_program(&proj_dir.path, "./node_modules/.bin/tsc", Some(&custom_path)),
+            proj_dir.path.join("./node_modules/.bin/tsc")
+        );
+
+        let (ok, out) = run_command_bounded_with_path(
+            &proj_dir.path,
+            "fake-cargo-verifier",
+            &[],
+            Some(&custom_path),
+        )
+        .expect("spawn fake verifier binary");
+        assert!(ok);
+        assert!(out.contains(&tool_dir.path.to_string_lossy().into_owned()));
     }
 }

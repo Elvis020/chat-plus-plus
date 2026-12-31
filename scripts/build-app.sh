@@ -38,7 +38,7 @@ case "$mode" in
 esac
 printf '%s\n' 'CHAT_BUILD_STAGE Bundle'
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-app="build/Chat.app"
+app="build/Chat++.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "target/$mode/chat" "$app/Contents/MacOS/chat"
@@ -54,8 +54,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>chat</string>
 <key>CFBundleIdentifier</key><string>uk.co.degreat.Chat</string>
-<key>CFBundleName</key><string>Chat</string>
-<key>CFBundleDisplayName</key><string>Chat</string>
+<key>CFBundleName</key><string>Chat++</string>
+<key>CFBundleDisplayName</key><string>Chat++</string>
 $icon_key
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
@@ -114,5 +114,10 @@ if [ "$identity" = "-" ]; then
   fi
   printf 'No signing identity found: signing ad hoc, so macOS will ask for permissions again after each update.\n' >&2
 fi
-codesign --force --deep --sign "$identity" "$app"
+if [ "$identity" = "-" ]; then
+  codesign --force --deep --sign "-" "$app"
+else
+  # Hardened Runtime + secure timestamp are required for Apple notarization.
+  codesign --force --deep --options runtime --timestamp --sign "$identity" "$app"
+fi
 printf 'Built %s (signed by %s)\n' "$app" "$identity"

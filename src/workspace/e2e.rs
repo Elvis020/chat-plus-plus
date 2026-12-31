@@ -342,6 +342,54 @@ fn image_only_composer_draft_cannot_be_deleted(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+#[gpui::test]
+fn composer_image_can_be_copied_by_button_and_cut_with_keyboard(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let img_path = project.join("shot.png");
+    let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 140, 220, 255]));
+    img.save(&img_path).unwrap();
+
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|workspace, cx| {
+        workspace.composer_images.push(ImageAttachment {
+            path: img_path.clone(),
+            label: "shot.png".into(),
+        });
+        cx.notify();
+    });
+    d.settle();
+
+    let copy_bounds = d.cx.debug_bounds("copy-composer-image-0").expect("copy button should be rendered");
+    d.cx.simulate_click(copy_bounds.center(), gpui::Modifiers::none());
+    d.settle();
+
+    assert!(d.read(|s| s.preview_image.is_none()), "clicking copy must not open the lightbox");
+    let copied = d.cx.update(|_, app| crate::pasteboard::image(app));
+    assert!(copied.as_ref().is_some_and(|(bytes, ext)| *ext == "png" && bytes.starts_with(b"\x89PNG")));
+
+    // Clear clipboard, then cut the image with ⌘X from the composer and paste it back with ⌘V.
+    d.cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+    d.cx.update(|window, app| {
+        d.ws.update(app, |workspace, cx| {
+            workspace.composer.update(cx, |input, cx| input.focus(window, cx));
+        });
+    });
+    d.keys("cmd-x");
+    d.settle();
+
+    assert!(d.read(|s| s.composer_images.is_empty()), "⌘X with no text selection should cut the attached image");
+    let cut = d.cx.update(|_, app| crate::pasteboard::image(app));
+    assert!(cut.as_ref().is_some_and(|(bytes, ext)| *ext == "png" && bytes.starts_with(b"\x89PNG")));
+
+    d.keys("cmd-v");
+    d.settle();
+    assert_eq!(d.read(|s| s.composer_images.len()), 1, "⌘V should paste the copied/cut image into another chat");
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// An unrelated project config cannot affect the status layout. Seed the
 /// already-tested checkout result rather than relying on this test process
 /// itself having a trusted Git remote.
@@ -1990,13 +2038,10 @@ fn preferences_pointer_lifecycle_preserves_focus_and_reopens_cleanly(cx: &mut Te
         d.read(|s| s.prefs_open && !s.prefs_exiting && s.prefs_motion == !crate::motion::reduced())
     );
 
-    let scrim =
-        d.cx.debug_bounds("prefs-scrim")
-            .expect("the modal scrim is drawn");
-    d.cx.simulate_click(
-        point(scrim.left() + px(4.), scrim.top() + px(4.)),
-        Modifiers::none(),
-    );
+    let close =
+        d.cx.debug_bounds("close-prefs")
+            .expect("the Back to chat button is drawn");
+    d.cx.simulate_click(close.center(), Modifiers::none());
     d.settle();
     assert!(
         d.read(|s| !s.prefs_open && s.prefs_exiting == !crate::motion::reduced()),
@@ -2028,11 +2073,11 @@ fn preferences_pointer_lifecycle_preserves_focus_and_reopens_cleanly(cx: &mut Te
     );
     let dialog =
         d.cx.debug_bounds("preferences-dialog")
-            .expect("the immediate dialog is drawn");
+            .expect("the immediate full-page settings view is drawn");
     assert_eq!(
         dialog.size,
-        gpui::size(px(930.), px(640.)),
-        "the modal keeps its viewport-relative sizing outside the motion wrapper"
+        scrim.size,
+        "full-page settings fills the entire viewport"
     );
 
     d.act(|s, cx| s.set_side_open(false, false, cx));
