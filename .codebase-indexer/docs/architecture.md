@@ -110,6 +110,7 @@ chat/
 | C ABI header | `mobile/bridge/include/chat_bridge.h` | Defines the FFI boundary between Swift (`mobile/Chat/`) and Rust (`mobile/bridge/`) |
 | Prototype canvas spec | `src/canvas/prototype.md` | Defines `.chat/canvases/<name>/` layout (`canvas.json`, `tokens.css`, `kit.css`, `screens/*.html`) |
 | Vendored GPUI patch notice | `vendor/gpui/NOTICE` | Lists the Metal backdrop-blur modifications applied to vendored GPUI `0.2.2` |
+| Release & notarization workflow | `.github/workflows/release.yml`, `scripts/build-app.sh`, `scripts/install-app.sh` | Packages, Developer-ID signs (Hardened Runtime + timestamp), and notarizes `Chat++.app` DMG/ZIP releases |
 
 ## External Dependencies
 | Name | Purpose |

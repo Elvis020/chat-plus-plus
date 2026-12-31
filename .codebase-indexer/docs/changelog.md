@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-31 — Sync index docs to HEAD `90c3176` (Chat++ release pipeline, verifier tests, and co-change coupling)
+- Documented the notarized `Chat++.app` release workflow artifact (`.github/workflows/release.yml`, `scripts/build-app.sh`, `scripts/install-app.sh`) in `architecture.md` and updated `CHAT_INSTALL_DIR` (`Chat++.app`) in `implementation.md`.
+- Updated `implementation.md` with `NEXT_STEPS_GUIDANCE` (`src/agent.rs`), `TabKind::GrokUsage`, `PromptFlight` / `arm_or_delete_thread` / `image_lightbox_view` / `count_badge` (`src/workspace/`), and corrected `src/shadow_verifier.rs` inline test count (`7`).
+- Refreshed `patterns.md` co-change coupling metrics from `coupling_report.py` (112 commits, 318 source files) and recorded the static UI lint (`src/ui_lint.rs`), reduced-motion (`src/motion.rs`), and macOS pasteboard/drag-drop (`src/pasteboard.rs`, `vendor/gpui/src/platform/mac/window.rs`) patterns.
+
 ## 2026-12-30 — Grok ACP + WebView quota, `/btw` side-questions, static UI lint guardrails, ACE hardening, motion/clipboard polish, and Chat++ notarized release
 - Added Grok (`@xai-official/grok`) as a default ACP agent with tailored effort stops, idle turn watchdog, provider icon, and a persistent `WKWebView` quota observer (`src/agent.rs`, `src/icons.rs`, `assets/icons/ai_grok.svg`, `src/workspace/grok_usage.rs`, `src/workspace/usage.rs`), plus subagent step metadata (`SubagentMeta`/`SubagentStep`) and inferred context-window tracking (`src/model.rs`, `src/workspace/activity_cards.rs`).
 - Added ephemeral `/btw` read-only split-pane side-questions (`src/workspace/side_question.rs`, `src/workspace.rs`, `src/workspace/preferences.rs`), tiered static UI lint guardrails (`src/ui_lint.rs`, `src/shadow_verifier.rs`, `src/settings.rs`), and TinyASR streaming discovery in Handy voice dictation (`src/voice/handy.rs`).
@@ -41,7 +46,3 @@
 
 ## 2026-12-08 — Smart-focus notification system, distinct sounds, and in-app toast stack
 - Added OpenCode-style notification categories (`Done`, `Attention`, `Error`), 12 macOS `NSSound` presets plus mute, per-category toggles/pickers/preview controls, smart-focus banner suppression on the active visible thread, and stacked clickable in-app toast cards (`src/settings.rs`, `src/notify.rs`, `src/workspace/notifications.rs`, `src/workspace/preferences.rs`, `src/workspace.rs`, `src/workspace/remote.rs`, `src/workspace/chrome.rs`, `src/workspace/e2e.rs`).
-
-## 2026-12-07 — Initial index
-- First scan of codebase at HEAD `c2d538f4254e` (101 source files, 3,186,453 bytes, max depth 4)
-- Generated `architecture.md`, `implementation.md`, `patterns.md`, `decisions.md`

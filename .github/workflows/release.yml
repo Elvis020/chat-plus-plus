@@ -75,11 +75,11 @@ jobs:
             -volname "Chat++" \
             -srcfolder dmg-staging \
             -ov -format UDZO \
-            "dist/Chat++-${TAG}-macos-arm64.dmg"
+            "dist/Chat++.dmg"
 
           ditto -c -k --sequesterRsrc --keepParent \
             build/Chat++.app \
-            "dist/Chat++-${TAG}-macos-arm64.zip"
+            "dist/Chat++.zip"
 
       - name: Notarize and Staple Release Artifacts
         if: env.MACOS_CERTIFICATE_P12 != '' && env.APPLE_ID != '' && env.APPLE_TEAM_ID != '' && env.APPLE_APP_SPECIFIC_PASSWORD != ''
@@ -90,8 +90,8 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
-          DMG="dist/Chat++-${TAG}-macos-arm64.dmg"
-          ZIP="dist/Chat++-${TAG}-macos-arm64.zip"
+          DMG="dist/Chat++.dmg"
+          ZIP="dist/Chat++.zip"
 
           xcrun notarytool submit "$DMG" \
             --apple-id "$APPLE_ID" \

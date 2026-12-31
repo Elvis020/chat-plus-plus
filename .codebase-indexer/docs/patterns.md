@@ -17,23 +17,24 @@
 - Async & concurrency: GPUI `cx.spawn` / `futures::channel::mpsc` for UI-bound streams; `tokio` multi-thread runtime for `iroh` remote access (`src/remote.rs`, `mobile/bridge/src/lib.rs`); background `Mutex<Connection>` writer in `src/store.rs`.
 - Protocol isolation: ACP types stay confined to `src/agent.rs`, which emits plain `Event`s; `src/remote.rs` frames newline-delimited JSON with `MAX_LINE` caps (8 MiB on Mac, 16 MiB in `chat-bridge`).
 - Persistence & caching: `OnceLock<Mutex<HashMap<...>>>` for bounded in-memory caches (`context_pack.rs`); FNV-1a checksums for SQLite migration verification (`src/store/migrations.rs`).
-- Platform-specific code: `#[cfg(target_os = "macos")]` guards Keychain, Cocoa/AppKit notifications, and `security-framework` usage, with file-based fallbacks when `CHAT_CONFIG_DIR` is set.
+- Platform-specific code: `#[cfg(target_os = "macos")]` guards Keychain, Cocoa/AppKit notifications, clipboard/dragged-image pasteboard access (`src/pasteboard.rs`, `vendor/gpui/src/platform/mac/window.rs`), and `security-framework` usage, with file-based fallbacks when `CHAT_CONFIG_DIR` is set.
+- UI verification & motion guardrails: `src/ui_lint.rs` runs tiered static lint checks (`UiLintTier`) through `src/shadow_verifier.rs` across web, GPUI workspace, and prototype canvas files; `src/motion.rs` centralizes eased/spring UI transitions (`stagger_in`, `cascade_text`, `dissolve_out`, `launch_recoil`, `prompt_flight`) that honor `CHAT_REDUCE_MOTION`.
 
 ## Co-Change Coupling (Git History)
-Top co-changed pairs from `coupling_report.py` (61 commits scanned, 104 source files):
+Top co-changed pairs from `coupling_report.py` (112 commits scanned, 318 source files):
 
 | File A | File B | Coupling Signal |
 |---|---|---|
-| `src/workspace/composer_keys.rs` | `src/workspace/points.rs` | Co-changed in 2 commits (Jaccard: 1.0) |
-| `src/workspace.rs` | `src/workspace/chrome.rs` | Co-changed in 21 commits (Jaccard: 0.7241) |
-| `src/workspace/e2e/agent_handoff.rs` | `src/workspace/e2e/queue_tray.rs` | Co-changed in 2 commits (Jaccard: 0.6667) |
-| `src/canvas/viewer.js` | `src/workspace/prototype.rs` | Co-changed in 2 commits (Jaccard: 0.6667) |
-| `src/main.rs` | `src/workspace.rs` | Co-changed in 19 commits (Jaccard: 0.6552) |
-| `src/workspace.rs` | `src/workspace/chat.rs` | Co-changed in 19 commits (Jaccard: 0.6333) |
-| `src/model.rs` | `src/workspace/chrome.rs` | Co-changed in 16 commits (Jaccard: 0.6154) |
-| `src/settings.rs` | `src/workspace/preferences.rs` | Co-changed in 11 commits (Jaccard: 0.6111) |
-| `src/settings.rs` | `src/workspace/chat.rs` | Co-changed in 14 commits (Jaccard: 0.6087) |
-| `src/main.rs` | `src/workspace/side.rs` | Co-changed in 14 commits (Jaccard: 0.6087) |
+| `src/dev_server.rs` | `src/workspace/dev_servers.rs` | Co-changed in 3 commits (Jaccard: 1.0) |
+| `vendor/gpui/src/scene.rs` | `vendor/gpui/src/style.rs` | Co-changed in 2 commits (Jaccard: 1.0) |
+| `vendor/gpui/src/platform/mac/metal_renderer.rs` | `vendor/gpui/src/style.rs` | Co-changed in 2 commits (Jaccard: 1.0) |
+| `vendor/gpui/src/platform/mac/metal_renderer.rs` | `vendor/gpui/src/scene.rs` | Co-changed in 2 commits (Jaccard: 1.0) |
+| `vendor/gpui/src/platform/mac/backdrop_blur.rs` | `vendor/gpui/src/style.rs` | Co-changed in 2 commits (Jaccard: 1.0) |
+| `vendor/gpui/src/platform/mac/backdrop_blur.rs` | `vendor/gpui/src/scene.rs` | Co-changed in 2 commits (Jaccard: 1.0) |
+| `vendor/gpui/src/platform/mac/backdrop_blur.rs` | `vendor/gpui/src/platform/mac/metal_renderer.rs` | Co-changed in 2 commits (Jaccard: 1.0) |
+| `src/workspace/live_activity.rs` | `src/workspace/reveal.rs` | Co-changed in 2 commits (Jaccard: 1.0) |
+| `src/mcp_proxy.rs` | `src/spill_firewall.rs` | Co-changed in 2 commits (Jaccard: 1.0) |
+| `helpers/voice/main.swift` | `src/voice.rs` | Co-changed in 2 commits (Jaccard: 1.0) |
 
 ## Testing Conventions
 - Unit tests live inline in `#[cfg(test)] mod tests` within each Rust source file.
