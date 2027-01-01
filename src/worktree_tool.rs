@@ -139,7 +139,14 @@ fn describe_xpatch() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "ops": {"type": "array", "description": "Positional patch op tuples."},
+                "ops": {
+                    "type": "array",
+                    "description": "Positional patch op tuples.",
+                    "items": {
+                        "type": "array",
+                        "items": {"type": "string"}
+                    }
+                },
                 "v": {"type": "boolean", "description": "Run inline shadow_verifier after writing (default true)."},
                 "worktree": {"type": "string", "description": "Optional active worktree path."}
             },
@@ -2027,6 +2034,25 @@ mod tests {
                 schema["name"],
                 desc.len()
             );
+            fn check_array_items(tool_name: &Value, node: &Value) {
+                if let Some(obj) = node.as_object() {
+                    if obj.get("type").and_then(Value::as_str) == Some("array") {
+                        let items = obj.get("items");
+                        assert!(
+                            items.is_some_and(Value::is_object),
+                            "tool `{tool_name}` has an array schema missing `items`: {node}"
+                        );
+                    }
+                    for child in obj.values() {
+                        check_array_items(tool_name, child);
+                    }
+                } else if let Some(arr) = node.as_array() {
+                    for child in arr {
+                        check_array_items(tool_name, child);
+                    }
+                }
+            }
+            check_array_items(&schema["name"], &schema["inputSchema"]);
         }
         let bare = handle(
             &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
